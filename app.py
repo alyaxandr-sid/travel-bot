@@ -97,6 +97,10 @@ dp = Dispatcher()
 app = FastAPI(title="Trip Timeline Mini App")
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
+@app.api_route("/health", methods=["GET", "HEAD"])
+async def health():
+    return {"status": "ok"}
+
 
 # ==============================================================================
 # ГЛАВА 2. БАЗА ДАННЫХ И МИГРАЦИИ
