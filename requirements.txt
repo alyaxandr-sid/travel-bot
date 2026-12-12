@@ -5,5 +5,5 @@ google-genai==0.3.0
 aiosqlite==0.20.0
 httpx
 protobuf
-pydantic
+pydantic>=2.10.0,<3.0.0
 python-dotenv
