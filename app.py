@@ -1,20 +1,18 @@
-
-
-# cloudflared tunnel --url http://localhost:8000
-
 # ==============================================================================
 # ГЛАВА 1. ИМПОРТЫ, КОНСТАНТЫ И МОДЕЛИ ДАННЫХ
 # ==============================================================================
+# cloudflared tunnel --url http://localhost:8000
 import asyncio
 import json
 import logging
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote_plus
-
+import traceback
 import aiosqlite
 import httpx
 import uvicorn
@@ -28,7 +26,7 @@ from google.genai import types as genai_types
 from pydantic import BaseModel
 from dotenv import load_dotenv
 load_dotenv()
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True)
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
@@ -2606,3 +2604,10 @@ async def main() -> None:
         ),
     )
 
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        raise
