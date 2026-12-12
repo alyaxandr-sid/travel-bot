@@ -7,13 +7,15 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import parse_qsl, quote_plus
 import traceback
 import aiosqlite
@@ -21,12 +23,12 @@ import httpx
 import uvicorn
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from google import genai
 from google.genai import types as genai_types
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 load_dotenv()
 logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True)
@@ -95,6 +97,35 @@ class AnalyzeGapsRequest(BaseModel):
     chat_id: int
 
 
+class DatabaseActionRequest(BaseModel):
+    chat_id: int
+
+
+class EventEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: Literal["hotel", "flight", "cruise", "train_bus", "transfer", "activity"] | None = None
+    title: str | None = Field(default=None, max_length=500)
+    start_time: str | None = Field(default=None, max_length=32)
+    end_time: str | None = Field(default=None, max_length=32)
+    location: str | None = Field(default=None, max_length=500)
+    origin_code: str | None = Field(default=None, max_length=100)
+    dest_location: str | None = Field(default=None, max_length=500)
+    dest_code: str | None = Field(default=None, max_length=100)
+    terminal: str | None = Field(default=None, max_length=100)
+    arrival_terminal: str | None = Field(default=None, max_length=100)
+    gate: str | None = Field(default=None, max_length=100)
+    seat: str | None = Field(default=None, max_length=100)
+    boarding_door: str | None = Field(default=None, max_length=100)
+    duration: str | None = Field(default=None, max_length=100)
+    carrier: str | None = Field(default=None, max_length=300)
+    aircraft_or_vessel: str | None = Field(default=None, max_length=300)
+    booking_code: str | None = Field(default=None, max_length=200)
+    flight_number: str | None = Field(default=None, max_length=100)
+    notes: str | None = Field(default=None, max_length=4000)
+    reason: str | None = Field(default=None, max_length=4000)
+
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 app = FastAPI(title="Trip Timeline Mini App")
@@ -110,7 +141,9 @@ async def health():
 
 MAX_INIT_DATA_AGE_SECONDS = 30 * 60
 RAW_MESSAGE_RETENTION_DAYS = 60
-_API_RATE_LIMITS = {"analyze-gaps": 30, "refresh": 10}
+MAX_DATABASE_BACKUP_SIZE_BYTES = 20 * 1024 * 1024
+RESTORE_CONFIRMATION_TTL_SECONDS = 5 * 60
+_API_RATE_LIMITS = {"analyze-gaps": 30, "refresh": 10, "backup": 60}
 _api_request_times: dict[tuple[int, str], float] = {}
 
 
@@ -297,6 +330,76 @@ async def init_db() -> None:
         await db.commit()
 
 
+async def create_database_snapshot() -> bytes:
+    db_path = Path(DB_PATH)
+    if not db_path.is_file():
+        raise FileNotFoundError("Database file does not exist")
+
+    fd, snapshot_path = tempfile.mkstemp(suffix=".sqlite3")
+    os.close(fd)
+    try:
+        async with aiosqlite.connect(str(db_path)) as source:
+            async with aiosqlite.connect(snapshot_path) as destination:
+                await source.backup(destination)
+        snapshot = Path(snapshot_path).read_bytes()
+        if not snapshot:
+            raise ValueError("Database snapshot is empty")
+        return snapshot
+    finally:
+        Path(snapshot_path).unlink(missing_ok=True)
+
+
+async def validate_database_snapshot(snapshot_path: str | Path) -> None:
+    path = Path(snapshot_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError("Backup file is empty or missing")
+    if path.stat().st_size > MAX_DATABASE_BACKUP_SIZE_BYTES:
+        raise ValueError("Backup file exceeds Telegram's download limit")
+
+    required_columns = {
+        "events": {
+            "id", "chat_id", "event_type", "title", "start_time", "end_time",
+            "location", "origin_code", "dest_location", "dest_code", "terminal",
+            "arrival_terminal", "gate", "seat", "boarding_door", "duration",
+            "carrier", "aircraft_or_vessel", "booking_code", "flight_number",
+            "notes", "raw_text", "file_id", "file_ids", "source_file_id",
+            "source_file_ids_json", "is_missing", "reason", "agent_fields", "created_at",
+        },
+        "flight_api_cache": {"cache_key", "payload_json", "fetched_at"},
+        "raw_messages": {
+            "id", "chat_id", "message_id", "media_group_id", "text_content",
+            "file_ids_json", "created_at",
+        },
+    }
+
+    try:
+        async with aiosqlite.connect(str(path)) as db:
+            async with db.execute("PRAGMA integrity_check") as cursor:
+                integrity = await cursor.fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise ValueError("Backup database integrity check failed")
+
+            async with db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cursor:
+                tables = {row[0] for row in await cursor.fetchall()}
+            if not required_columns.keys() <= tables:
+                raise ValueError("Backup database is missing required tables")
+
+            for table, expected_columns in required_columns.items():
+                async with db.execute(f"PRAGMA table_info({table})") as cursor:
+                    actual_columns = {row[1] for row in await cursor.fetchall()}
+                if not expected_columns <= actual_columns:
+                    raise ValueError(f"Backup database has an incompatible {table} table")
+    except aiosqlite.Error as exc:
+        raise ValueError("Backup file is not a valid SQLite database") from exc
+
+
+async def restore_database_from_file(snapshot_path: str | Path) -> None:
+    await validate_database_snapshot(snapshot_path)
+    async with aiosqlite.connect(str(snapshot_path)) as source:
+        async with aiosqlite.connect(DB_PATH) as destination:
+            await source.backup(destination)
+
+
 # ==============================================================================
 # ГЛАВА 3. ДАТЫ, ФОРМАТИРОВАНИЕ, ССЫЛКИ И СЕРИАЛИЗАЦИЯ
 # ==============================================================================
@@ -312,7 +415,7 @@ def parse_dt(value: Optional[str]) -> Optional[datetime]:
         "%d.%m.%Y",
     ):
         try:
-            return datetime.strptime(s[: len(fmt)], fmt)
+            return datetime.strptime(s, fmt)
         except ValueError:
             continue
     return None
@@ -501,6 +604,114 @@ def is_complementary_match(existing: dict[str, Any], incoming: ParsedEvent) -> b
     return False
 
 
+def is_matching_event(existing: dict[str, Any], incoming: ParsedEvent) -> bool:
+    if existing.get("event_type") != incoming.event_type:
+        return False
+
+    if incoming.event_type != "flight":
+        return is_exact_duplicate(existing, incoming)
+
+    existing_start = parse_dt(existing.get("start_time"))
+    incoming_start = parse_dt(incoming.start_time)
+    if not existing_start or not incoming_start or existing_start.date() != incoming_start.date():
+        return False
+
+    existing_number = re.sub(r"[^a-z0-9]", "", normalize_key(str(existing.get("flight_number") or "")))
+    incoming_number = re.sub(r"[^a-z0-9]", "", normalize_key(incoming.flight_number))
+    if existing_number and incoming_number and existing_number != incoming_number:
+        return False
+
+    for field in ("origin_code", "dest_code"):
+        old_code = normalize_key(str(existing.get(field) or ""))
+        new_code = normalize_key(str(getattr(incoming, field) or ""))
+        if old_code and new_code and old_code != new_code:
+            return False
+
+    old_route = re.split(r"\s*(?:->|→|➝|⟶|➔)\s*", normalize_key(str(existing.get("title") or "")), maxsplit=1)
+    new_route = re.split(r"\s*(?:->|→|➝|⟶|➔)\s*", normalize_key(incoming.title), maxsplit=1)
+    if (
+        len(old_route) == 2 and len(new_route) == 2
+        and old_route[0] == new_route[1] and old_route[1] == new_route[0]
+    ):
+        return False
+
+    time_difference = abs((existing_start - incoming_start).total_seconds())
+    if existing_number and incoming_number:
+        return time_difference <= 6 * 60 * 60
+
+    if (
+        existing.get("origin_code") and incoming.origin_code
+        and existing.get("dest_code") and incoming.dest_code
+        and time_difference <= 30 * 60
+    ):
+        return True
+
+    if (
+        normalize_key(str(existing.get("title") or "")) == normalize_key(incoming.title)
+        and existing_start == incoming_start
+    ):
+        return True
+
+    return is_exact_duplicate(existing, incoming)
+
+
+def merge_existing_event_records(events: list[dict[str, Any]]) -> dict[str, Any]:
+    fields = (
+        "title", "start_time", "end_time", "location", "origin_code",
+        "dest_location", "dest_code", "terminal", "arrival_terminal",
+        "gate", "seat", "boarding_door", "duration", "carrier",
+        "aircraft_or_vessel", "booking_code", "flight_number",
+    )
+
+    def completeness(event: dict[str, Any]) -> int:
+        return sum(bool(str(event.get(field) or "").strip()) for field in fields)
+
+    ordered = sorted(events, key=lambda event: (completeness(event), -int(event.get("id") or 0)), reverse=True)
+    merged = dict(ordered[0])
+    for event in ordered[1:]:
+        for field in fields:
+            if not str(merged.get(field) or "").strip() and str(event.get(field) or "").strip():
+                merged[field] = event[field]
+
+    agent_fields: set[str] = set()
+    notes: list[str] = []
+    raw_texts: list[str] = []
+    for event in ordered:
+        try:
+            loaded = json.loads(event.get("agent_fields") or "[]")
+            if isinstance(loaded, list):
+                agent_fields.update(str(value) for value in loaded)
+        except (TypeError, json.JSONDecodeError):
+            pass
+        note = str(event.get("notes") or "").strip()
+        if note and normalize_key(note) not in {normalize_key(value) for value in notes}:
+            notes.append(note)
+        raw_text = str(event.get("raw_text") or "").strip()
+        if raw_text and raw_text not in raw_texts:
+            raw_texts.append(raw_text)
+
+    merged["agent_fields"] = json.dumps(sorted(agent_fields), ensure_ascii=False)
+    merged["notes"] = " | ".join(notes)
+    merged["raw_text"] = "\n---\n".join(raw_texts)
+    return merged
+
+
+def merge_source_file_ids(events: list[dict[str, Any]], new_file_ids: list[str]) -> list[str]:
+    merged: list[str] = []
+    for event in events:
+        for field_ids, field_id in (
+            ("source_file_ids_json", "source_file_id"),
+            ("file_ids", "file_id"),
+        ):
+            for file_id in parse_file_ids(event.get(field_ids), event.get(field_id)):
+                if file_id not in merged:
+                    merged.append(file_id)
+    for file_id in new_file_ids:
+        if file_id and file_id not in merged:
+            merged.append(file_id)
+    return merged
+
+
 def intervals_overlap(
     a_start: Optional[datetime],
     a_end: Optional[datetime],
@@ -559,18 +770,13 @@ def merge_event_fields(
     for field in updatable_fields:
         inc_val = getattr(incoming, field, "").strip()
         cur_val = (merged.get(field) or "").strip()
-        if inc_val and (not cur_val or (field != "title" and inc_val != cur_val)):
+        if inc_val and (not cur_val or inc_val != cur_val):
             merged[field] = inc_val
             agent_set.discard(field)
 
     merged["agent_fields"] = json.dumps(sorted(agent_set), ensure_ascii=False)
 
-    notes_parts = [p.strip() for p in [(merged.get("notes") or ""), incoming.notes] if p and p.strip()]
-    dedup_notes: list[str] = []
-    for p in notes_parts:
-        if normalize_key(p) not in {normalize_key(x) for x in dedup_notes}:
-            dedup_notes.append(p)
-    merged["notes"] = " | ".join(dedup_notes)
+    merged["notes"] = incoming.notes.strip() or (merged.get("notes") or "").strip()
 
     raw_parts = [p.strip() for p in [(merged.get("raw_text") or ""), new_raw_text] if p and p.strip()]
     if raw_parts:
@@ -594,16 +800,28 @@ def clean_json_text(raw: str) -> str:
     return txt.strip()
 
 
-async def parse_with_gemini(
+async def _parse_events_with_gemini(
     text: str = "",
-    images_bytes: Optional[list[bytes]] = None,
-) -> ParsedEvent:
+    images_bytes: Optional[list[bytes | tuple[bytes, str]]] = None,
+    allow_multiple: bool = False,
+) -> list[ParsedEvent]:
+    output_format = (
+        "Верни JSON-массив объектов такого формата. Даже если событие одно, верни массив из одного объекта."
+        if allow_multiple
+        else "Верни один JSON-объект такого формата."
+    )
+    multiple_event_rules = """
+Если документ содержит билет туда и обратно, верни два события: отдельно направление туда и отдельно обратное направление. Не объединяй их в одну карточку.
+Пересадочные рейсы одного направления считай одним событием с исходным пунктом вылета и конечным пунктом прибытия; не создавай отдельные события для пересадок.
+Не дублируй одно и то же направление.
+""".strip() if allow_multiple else ""
     prompt = """
 Ты — парсер бронирований и маршрутов путешествий.
 Извлеки структурированные данные из текста и/или изображений (билеты, посадочные талоны, брони отелей, трансферы, круизы, поезда/автобусы, активности).
 
-Верни ТОЛЬКО валидный JSON без markdown-оформления со следующими полями:
-{
+{output_format}
+Для каждого объекта используй следующие поля:
+{{
   "event_type": "hotel" | "flight" | "cruise" | "train_bus" | "transfer" | "activity",
   "title": "краткое название; для перелёта предпочтительно 'ГородВылета -> ГородПрилёта'",
   "start_time": "YYYY-MM-DD HH:MM",
@@ -623,19 +841,27 @@ async def parse_with_gemini(
   "booking_code": "код бронирования / PNR / номер заказа",
   "flight_number": "номер рейса / поезда / автобуса",
   "notes": "важные детали: чекин/чекаут, багаж, нюансы"
-}
+}}
 
 Правила:
 - Всегда старайся заполнить location.
 - Для дат используй формат YYYY-MM-DD HH:MM. Если год не указан, используй текущий год (или ближайшую будущую дату).
+- {multiple_event_rules}
 - Не добавляй пояснений вне JSON.
-""".strip()
+""".format(
+        output_format=output_format,
+        multiple_event_rules=multiple_event_rules,
+    ).strip()
 
     contents: list[Any] = [prompt]
     if text:
         contents.append(f"Текст сообщения:\n{text}")
-    for img in images_bytes or []:
-        contents.append(genai_types.Part.from_bytes(data=img, mime_type="image/jpeg"))
+    for media in images_bytes or []:
+        if isinstance(media, tuple):
+            data, mime_type = media
+        else:
+            data, mime_type = media, "image/jpeg"
+        contents.append(genai_types.Part.from_bytes(data=data, mime_type=mime_type))
 
     response = await gemini_client.aio.models.generate_content(
         model=GEMINI_MODEL,
@@ -643,41 +869,60 @@ async def parse_with_gemini(
     )
     raw = clean_json_text(response.text or "{}")
     data = json.loads(raw)
-    if not isinstance(data, dict):
-        data = {}
+    raw_events = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+    parsed_events: list[ParsedEvent] = []
+    for event_data in raw_events:
+        if not isinstance(event_data, dict):
+            continue
 
-    etype = str(data.get("event_type") or "activity").strip().lower()
-    if etype not in TYPE_LABELS:
-        etype = "activity"
+        etype = str(event_data.get("event_type") or "activity").strip().lower()
+        if etype not in TYPE_LABELS:
+            etype = "activity"
 
-    title = str(data.get("title") or "").strip()
-    location = str(data.get("location") or "").strip()
-    if not location:
-        location = title or TYPE_LABELS[etype]
-    if not title:
-        title = location or TYPE_LABELS[etype]
+        title = str(event_data.get("title") or "").strip()
+        location = str(event_data.get("location") or "").strip()
+        if not location:
+            location = title or TYPE_LABELS[etype]
+        if not title:
+            title = location or TYPE_LABELS[etype]
 
-    return ParsedEvent(
-        event_type=etype,
-        title=title,
-        start_time=str(data.get("start_time") or "").strip(),
-        end_time=str(data.get("end_time") or "").strip(),
-        location=location,
-        origin_code=str(data.get("origin_code") or "").strip(),
-        dest_location=str(data.get("dest_location") or "").strip(),
-        dest_code=str(data.get("dest_code") or "").strip(),
-        terminal=str(data.get("terminal") or "").strip(),
-        arrival_terminal=str(data.get("arrival_terminal") or "").strip(),
-        gate=str(data.get("gate") or "").strip(),
-        seat=str(data.get("seat") or "").strip(),
-        boarding_door=str(data.get("boarding_door") or "").strip(),
-        duration=str(data.get("duration") or "").strip(),
-        carrier=str(data.get("carrier") or "").strip(),
-        aircraft_or_vessel=str(data.get("aircraft_or_vessel") or "").strip(),
-        booking_code=str(data.get("booking_code") or "").strip(),
-        flight_number=str(data.get("flight_number") or "").strip(),
-        notes=str(data.get("notes") or "").strip(),
-    )
+        parsed_events.append(ParsedEvent(
+            event_type=etype,
+            title=title,
+            start_time=str(event_data.get("start_time") or "").strip(),
+            end_time=str(event_data.get("end_time") or "").strip(),
+            location=location,
+            origin_code=str(event_data.get("origin_code") or "").strip(),
+            dest_location=str(event_data.get("dest_location") or "").strip(),
+            dest_code=str(event_data.get("dest_code") or "").strip(),
+            terminal=str(event_data.get("terminal") or "").strip(),
+            arrival_terminal=str(event_data.get("arrival_terminal") or "").strip(),
+            gate=str(event_data.get("gate") or "").strip(),
+            seat=str(event_data.get("seat") or "").strip(),
+            boarding_door=str(event_data.get("boarding_door") or "").strip(),
+            duration=str(event_data.get("duration") or "").strip(),
+            carrier=str(event_data.get("carrier") or "").strip(),
+            aircraft_or_vessel=str(event_data.get("aircraft_or_vessel") or "").strip(),
+            booking_code=str(event_data.get("booking_code") or "").strip(),
+            flight_number=str(event_data.get("flight_number") or "").strip(),
+            notes=str(event_data.get("notes") or "").strip(),
+        ))
+    return parsed_events
+
+
+async def parse_events_with_gemini(
+    text: str = "",
+    images_bytes: Optional[list[bytes | tuple[bytes, str]]] = None,
+) -> list[ParsedEvent]:
+    return await _parse_events_with_gemini(text, images_bytes, allow_multiple=True)
+
+
+async def parse_with_gemini(
+    text: str = "",
+    images_bytes: Optional[list[bytes | tuple[bytes, str]]] = None,
+) -> ParsedEvent:
+    parsed_events = await _parse_events_with_gemini(text, images_bytes)
+    return parsed_events[0] if parsed_events else ParsedEvent()
 
 
 async def analyze_gaps_with_gemini(events: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -976,24 +1221,39 @@ async def fetch_flight_aerodatabox(flight_number: str, flight_date: str) -> dict
     return result
 
 
-async def download_event_images(ev: dict[str, Any]) -> list[bytes]:
-    file_ids = parse_file_ids(ev.get("file_ids"), ev.get("file_id"))
-    if not file_ids:
-        return []
+def telegram_file_mime_type(file_path: str) -> str:
+    mime_type, _ = mimetypes.guess_type(file_path)
+    if mime_type == "application/pdf" or (mime_type or "").startswith("image/"):
+        return mime_type
+    return "image/jpeg"
 
-    images: list[bytes] = []
-    for fid in file_ids:
+
+async def download_telegram_attachments(file_ids: list[str]) -> list[tuple[bytes, str]]:
+    attachments: list[tuple[bytes, str]] = []
+    for file_id in file_ids:
         try:
-            tg_file = await bot.get_file(fid)
+            tg_file = await bot.get_file(file_id)
             if not tg_file.file_path:
                 continue
             buf = await bot.download_file(tg_file.file_path)
             content = buf.read() if hasattr(buf, "read") else bytes(buf)
             if content:
-                images.append(content)
-        except Exception as e:
-            logger.warning("Failed to download image %s: %s", fid, e)
-    return images
+                attachments.append((content, telegram_file_mime_type(tg_file.file_path)))
+        except Exception as exc:
+            logger.warning("Failed to download attachment %s: %s", file_id, exc)
+    return attachments
+
+
+async def download_event_images(ev: dict[str, Any]) -> list[tuple[bytes, str]]:
+    file_ids = parse_file_ids(ev.get("file_ids"), ev.get("file_id"))
+    source_file_ids = parse_file_ids(
+        ev.get("source_file_ids_json"), ev.get("source_file_id")
+    )
+    file_ids.extend(fid for fid in source_file_ids if fid not in file_ids)
+    if not file_ids:
+        return []
+
+    return await download_telegram_attachments(file_ids)
 
 
 def build_refresh_context(ev: dict[str, Any]) -> str:
@@ -1081,37 +1341,28 @@ async def process_triggered_message(
     file_ids: list[str],
     chat_type: str = "supergroup",
 ) -> None:
-    images_bytes: list[bytes] = []
-    for fid in file_ids:
-        try:
-            tg_file = await bot.get_file(fid)
-            buf = await bot.download_file(tg_file.file_path)
-            if buf:
-                data = buf.read()
-                if data:
-                    images_bytes.append(data)
-            if hasattr(buf, "close"):
-                buf.close()
-        except Exception as exc:
-            logger.warning("Failed to download file_id=%s: %s", fid, exc)
+    images_bytes = await download_telegram_attachments(file_ids)
 
     if not text_content.strip() and not images_bytes:
         return
 
     try:
-        parsed = await parse_with_gemini(text=text_content, images_bytes=images_bytes)
+        parsed_events = await parse_events_with_gemini(text=text_content, images_bytes=images_bytes)
     except Exception as exc:
         logger.warning("parse_with_gemini failed chat=%s msg=%s: %s", chat_id, reply_to_message_id, exc)
         return
 
-    if not parsed or not (parsed.title or "").strip() or not (parsed.start_time or "").strip():
+    parsed_events = [
+        parsed for parsed in parsed_events
+        if (parsed.title or "").strip() and (parsed.start_time or "").strip()
+    ]
+    if not parsed_events:
         logger.info("Parsed empty/incomplete event chat=%s msg=%s", chat_id, reply_to_message_id)
         return
 
     source_file_id = file_ids[0] if file_ids else ""
     source_file_ids_json = json.dumps(file_ids, ensure_ascii=False)
-    overlap_titles: list[str] = []
-    action_note = "Добавлено в маршрут"
+    summaries: list[str] = []
 
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -1121,108 +1372,130 @@ async def process_triggered_message(
         )
         existing = [dict(r) for r in await cur.fetchall()]
 
-        for ev in existing:
-            e_start = str(ev.get("start_time") or "").strip()
-            e_end = str(ev.get("end_time") or e_start).strip()
-            p_end = (parsed.end_time or parsed.start_time).strip()
-            if e_start and parsed.start_time and e_start < p_end and e_end > parsed.start_time:
-                t = str(ev.get("title") or "").strip()
-                if t and t not in overlap_titles:
-                    overlap_titles.append(t)
+        for parsed in parsed_events:
+            matches = [event for event in existing if is_matching_event(event, parsed)]
+            match_ids = {event["id"] for event in matches}
+            other_events = [event for event in existing if event.get("id") not in match_ids]
+            overlap_titles = find_overlapping_titles(parsed.model_dump(), other_events)
 
-        dup = next(
-            (
-                r for r in existing
-                if normalize_key(str(r.get("title") or "")) == normalize_key(parsed.title)
-                and str(r.get("start_time") or "").strip() == parsed.start_time.strip()
-            ),
-            None,
-        )
+            if matches:
+                merged = merge_existing_event_records(matches)
+                event_id = merged["id"]
+                merged = merge_event_fields(merged, parsed, "", text_content)
+                merged_file_ids = merge_source_file_ids(matches, file_ids)
+                merged["file_id"] = merged_file_ids[0] if merged_file_ids else ""
+                merged["file_ids"] = json.dumps(merged_file_ids, ensure_ascii=False)
+                merged["source_file_id"] = merged["file_id"]
+                merged["source_file_ids_json"] = merged["file_ids"]
+                await db.execute(
+                    """
+                    UPDATE events SET
+                        event_type = ?, title = ?, start_time = ?, end_time = ?,
+                        location = ?, origin_code = ?, dest_location = ?, dest_code = ?,
+                        terminal = ?, arrival_terminal = ?, gate = ?,
+                        seat = ?, boarding_door = ?, duration = ?, carrier = ?,
+                        aircraft_or_vessel = ?, booking_code = ?, flight_number = ?,
+                        notes = ?, raw_text = ?, file_id = ?, file_ids = ?,
+                        source_file_id = ?, source_file_ids_json = ?, agent_fields = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        parsed.event_type or merged.get("event_type") or "activity",
+                        merged["title"],
+                        merged["start_time"],
+                        merged["end_time"],
+                        merged["location"],
+                        merged["origin_code"].upper(),
+                        merged["dest_location"],
+                        merged["dest_code"].upper(),
+                        merged["terminal"],
+                        merged["arrival_terminal"],
+                        merged["gate"],
+                        merged["seat"],
+                        merged["boarding_door"],
+                        merged["duration"],
+                        merged["carrier"],
+                        merged["aircraft_or_vessel"],
+                        merged["booking_code"],
+                        merged["flight_number"],
+                        merged["notes"],
+                        merged.get("raw_text", ""),
+                        merged["file_id"],
+                        merged["file_ids"],
+                        merged["source_file_id"],
+                        merged["source_file_ids_json"],
+                        merged["agent_fields"],
+                        event_id,
+                    ),
+                )
+                duplicate_ids = [event["id"] for event in matches if event["id"] != event_id]
+                if duplicate_ids:
+                    await db.executemany(
+                        "DELETE FROM events WHERE id = ?",
+                        [(duplicate_id,) for duplicate_id in duplicate_ids],
+                    )
+                merged.update({"id": event_id, "chat_id": chat_id, "is_missing": 0})
+                existing = other_events + [merged]
+                action_note = "Обновлено существующее событие"
+            else:
+                ins = await db.execute(
+                    """
+                    INSERT INTO events (
+                        chat_id, event_type, title, start_time, end_time,
+                        location, origin_code, dest_location, dest_code,
+                        terminal, arrival_terminal, gate,
+                        seat, boarding_door, duration, carrier,
+                        aircraft_or_vessel, booking_code, flight_number,
+                        notes, source_file_id, source_file_ids_json, is_missing
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        chat_id,
+                        parsed.event_type or "activity",
+                        parsed.title.strip(),
+                        parsed.start_time.strip(),
+                        (parsed.end_time or "").strip(),
+                        (parsed.location or "").strip(),
+                        (parsed.origin_code or "").strip().upper(),
+                        (parsed.dest_location or "").strip(),
+                        (parsed.dest_code or "").strip().upper(),
+                        (parsed.terminal or "").strip(),
+                        (parsed.arrival_terminal or "").strip(),
+                        (parsed.gate or "").strip(),
+                        (parsed.seat or "").strip(),
+                        (parsed.boarding_door or "").strip(),
+                        (parsed.duration or "").strip(),
+                        (parsed.carrier or "").strip(),
+                        (parsed.aircraft_or_vessel or "").strip(),
+                        (parsed.booking_code or "").strip(),
+                        (parsed.flight_number or "").strip(),
+                        (parsed.notes or "").strip(),
+                        source_file_id,
+                        source_file_ids_json,
+                    ),
+                )
+                event_id = ins.lastrowid
+                event_record = parsed.model_dump()
+                event_record.update({
+                    "id": event_id,
+                    "chat_id": chat_id,
+                    "is_missing": 0,
+                    "source_file_id": source_file_id,
+                    "source_file_ids_json": source_file_ids_json,
+                    "file_id": "",
+                    "file_ids": "[]",
+                })
+                existing.append(event_record)
+                action_note = "Добавлено в маршрут"
 
-        if dup:
-            event_id = dup["id"]
-            await db.execute(
-                """
-                UPDATE events SET
-                    event_type = ?, title = ?, start_time = ?, end_time = ?,
-                    location = ?, origin_code = ?, dest_location = ?, dest_code = ?,
-                    terminal = ?, arrival_terminal = ?, gate = ?,
-                    seat = ?, boarding_door = ?, duration = ?, carrier = ?,
-                    aircraft_or_vessel = ?, booking_code = ?, flight_number = ?,
-                    notes = ?, source_file_id = COALESCE(NULLIF(?, ''), source_file_id),
-                    source_file_ids_json = COALESCE(NULLIF(?, '[]'), source_file_ids_json)
-                WHERE id = ?
-                """,
-                (
-                    parsed.event_type or dup.get("event_type") or "activity",
-                    parsed.title.strip(),
-                    parsed.start_time.strip(),
-                    (parsed.end_time or "").strip(),
-                    (parsed.location or "").strip(),
-                    (parsed.origin_code or "").strip().upper(),
-                    (parsed.dest_location or "").strip(),
-                    (parsed.dest_code or "").strip().upper(),
-                    (parsed.terminal or "").strip(),
-                    (parsed.arrival_terminal or "").strip(),
-                    (parsed.gate or "").strip(),
-                    (parsed.seat or "").strip(),
-                    (parsed.boarding_door or "").strip(),
-                    (parsed.duration or "").strip(),
-                    (parsed.carrier or "").strip(),
-                    (parsed.aircraft_or_vessel or "").strip(),
-                    (parsed.booking_code or "").strip(),
-                    (parsed.flight_number or "").strip(),
-                    (parsed.notes or "").strip(),
-                    source_file_id,
-                    source_file_ids_json,
-                    event_id,
-                ),
+            logger.info("SAVED event_id=%s chat_id=%s title=%s", event_id, chat_id, parsed.title)
+            summaries.append(
+                format_parsed_summary(parsed, action_note=action_note, overlap_titles=overlap_titles)
             )
-            action_note = "Обновлено существующее событие"
-        else:
-            ins = await db.execute(
-                """
-                INSERT INTO events (
-                    chat_id, event_type, title, start_time, end_time,
-                    location, origin_code, dest_location, dest_code,
-                    terminal, arrival_terminal, gate,
-                    seat, boarding_door, duration, carrier,
-                    aircraft_or_vessel, booking_code, flight_number,
-                    notes, source_file_id, source_file_ids_json, is_missing
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    chat_id,
-                    parsed.event_type or "activity",
-                    parsed.title.strip(),
-                    parsed.start_time.strip(),
-                    (parsed.end_time or "").strip(),
-                    (parsed.location or "").strip(),
-                    (parsed.origin_code or "").strip().upper(),
-                    (parsed.dest_location or "").strip(),
-                    (parsed.dest_code or "").strip().upper(),
-                    (parsed.terminal or "").strip(),
-                    (parsed.arrival_terminal or "").strip(),
-                    (parsed.gate or "").strip(),
-                    (parsed.seat or "").strip(),
-                    (parsed.boarding_door or "").strip(),
-                    (parsed.duration or "").strip(),
-                    (parsed.carrier or "").strip(),
-                    (parsed.aircraft_or_vessel or "").strip(),
-                    (parsed.booking_code or "").strip(),
-                    (parsed.flight_number or "").strip(),
-                    (parsed.notes or "").strip(),
-                    source_file_id,
-                    source_file_ids_json,
-                ),
-            )
-            event_id = ins.lastrowid
 
         await db.commit()
 
-    logger.info("SAVED event_id=%s chat_id=%s title=%s", event_id, chat_id, parsed.title)
-
-    summary_text = format_parsed_summary(parsed, action_note=action_note, overlap_titles=overlap_titles)
+    summary_text = "\n\n".join(summaries)
     kb = make_open_app_kb(chat_type, chat_id)
     try:
         await bot.send_message(
@@ -1352,9 +1625,183 @@ async def on_message_reaction(event: types.MessageReactionUpdated):
     )
 
 
+def is_database_backup_message(message: Any) -> bool:
+    document = getattr(message, "document", None)
+    filename = str(getattr(document, "file_name", "") or "")
+    caption = str(getattr(message, "caption", "") or "")
+    return filename.startswith("travel-bot-backup-") and filename.endswith(".sqlite3") and caption.startswith(
+        "Резервная копия базы Travel Bot"
+    )
+
+
+def database_backup_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="♻️ Восстановить эту копию", callback_data="dbrestore:start")
+    ]])
+
+
+def database_restore_confirmation_keyboard(user_id: int, created_at: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Подтвердить замену базы",
+            callback_data=f"dbrestore:confirm:{user_id}:{created_at}",
+        ),
+        InlineKeyboardButton(
+            text="Отмена",
+            callback_data=f"dbrestore:cancel:{user_id}:{created_at}",
+        ),
+    ]])
+
+
+@dp.callback_query(F.data.startswith("dbrestore:"))
+async def handle_database_restore(callback: types.CallbackQuery):
+    message = callback.message
+    if not message or not is_database_backup_message(message):
+        await callback.answer("Это сообщение не является резервной копией бота.", show_alert=True)
+        return
+
+    try:
+        await authorize_chat_access(message.chat.id, callback.from_user.id)
+    except HTTPException:
+        await callback.answer("Восстанавливать базу может только администратор чата.", show_alert=True)
+        return
+
+    parts = str(callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "start":
+        file_size = getattr(message.document, "file_size", None)
+        if file_size and file_size > MAX_DATABASE_BACKUP_SIZE_BYTES:
+            await callback.answer("Файл превышает лимит скачивания Telegram (20 МБ).", show_alert=True)
+            return
+        created_at = int(time.time())
+        try:
+            await message.edit_reply_markup(
+                reply_markup=database_restore_confirmation_keyboard(callback.from_user.id, created_at)
+            )
+        except Exception as exc:
+            logger.warning("Could not show database restore confirmation: %s", exc)
+            await callback.answer("Не удалось открыть подтверждение. Попробуйте ещё раз.", show_alert=True)
+            return
+        await callback.answer("Подтвердите замену всей базы данных.")
+        return
+
+    if action not in {"confirm", "cancel"} or len(parts) != 4:
+        await callback.answer("Кнопка устарела. Нажмите восстановление ещё раз.", show_alert=True)
+        return
+
+    try:
+        initiating_user_id = int(parts[2])
+        created_at = int(parts[3])
+    except ValueError:
+        await callback.answer("Кнопка подтверждения недействительна.", show_alert=True)
+        return
+
+    if callback.from_user.id != initiating_user_id:
+        await callback.answer("Подтвердить операцию может только начавший её администратор.", show_alert=True)
+        return
+    confirmation_age = time.time() - created_at
+    if confirmation_age < 0 or confirmation_age > RESTORE_CONFIRMATION_TTL_SECONDS:
+        await message.edit_reply_markup(reply_markup=database_backup_keyboard())
+        await callback.answer("Подтверждение истекло. Начните восстановление заново.", show_alert=True)
+        return
+
+    if action == "cancel":
+        await message.edit_reply_markup(reply_markup=database_backup_keyboard())
+        await callback.answer("Восстановление отменено.")
+        return
+
+    file_size = getattr(message.document, "file_size", None)
+    if file_size and file_size > MAX_DATABASE_BACKUP_SIZE_BYTES:
+        await message.edit_reply_markup(reply_markup=database_backup_keyboard())
+        await callback.answer("Файл превышает лимит скачивания Telegram (20 МБ).", show_alert=True)
+        return
+
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception as exc:
+        logger.warning("Could not disable database restore button: %s", exc)
+        await callback.answer("Не удалось подтвердить операцию. Попробуйте ещё раз.", show_alert=True)
+        return
+
+    await callback.answer("Проверяю файл и восстанавливаю базу…")
+    temp_path: Optional[str] = None
+    try:
+        telegram_file = await bot.get_file(message.document.file_id)
+        if telegram_file.file_size and telegram_file.file_size > MAX_DATABASE_BACKUP_SIZE_BYTES:
+            raise ValueError("Backup file exceeds Telegram's download limit")
+        fd, temp_path = tempfile.mkstemp(suffix=".sqlite3")
+        os.close(fd)
+        await bot.download_file(telegram_file.file_path, destination=temp_path)
+        await restore_database_from_file(temp_path)
+    except Exception as exc:
+        logger.exception("Database restore failed chat=%s", message.chat.id)
+        try:
+            await message.edit_reply_markup(reply_markup=database_backup_keyboard())
+        except Exception:
+            pass
+        await bot.send_message(
+            message.chat.id,
+            "❌ Не удалось проверить или восстановить копию. Текущая база не была заменена.",
+        )
+        return
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
+
+    try:
+        await message.edit_reply_markup(reply_markup=database_backup_keyboard())
+    except Exception:
+        logger.exception("Could not restore database backup button chat=%s", message.chat.id)
+
+    await bot.send_message(
+        message.chat.id,
+        "✅ База восстановлена из копии. Данные всей базы заменены содержимым выбранного файла.",
+    )
+
+
 # ==============================================================================
 # ГЛАВА 8. REST API ДЛЯ MINI APP
 # ==============================================================================
+@app.post("/api/database/backup")
+async def api_create_database_backup(payload: DatabaseActionRequest, request: Request):
+    user = authenticate_mini_app_request(request)
+    await authorize_chat_access(payload.chat_id, user["id"])
+    enforce_api_rate_limit(user["id"], "backup")
+
+    try:
+        snapshot = await create_database_snapshot()
+    except Exception as exc:
+        logger.exception("Could not create database backup")
+        raise HTTPException(status_code=500, detail="Could not create database backup") from exc
+    if len(snapshot) > MAX_DATABASE_BACKUP_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Database backup is larger than Telegram's 20 MB download limit",
+        )
+
+    created_at = datetime.now(timezone.utc)
+    timestamp = created_at.strftime("%Y%m%dT%H%M%SZ")
+    filename = f"travel-bot-backup-{timestamp}.sqlite3"
+    caption = (
+        "Резервная копия базы Travel Bot\n"
+        f"Создана: {created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+        "ВНИМАНИЕ: файл содержит данные всех чатов, где работает бот.\n"
+        "Для восстановления нажмите кнопку под файлом и подтвердите замену базы."
+    )
+    try:
+        await bot.send_document(
+            chat_id=payload.chat_id,
+            document=BufferedInputFile(snapshot, filename=filename),
+            caption=caption,
+            reply_markup=database_backup_keyboard(),
+        )
+    except Exception as exc:
+        logger.exception("Could not send database backup chat=%s", payload.chat_id)
+        raise HTTPException(status_code=502, detail="Could not send database backup to chat") from exc
+
+    return {"ok": True, "filename": filename}
+
+
 @app.post("/api/analyze-gaps")
 async def api_analyze_gaps(payload: AnalyzeGapsRequest, request: Request):
     user = authenticate_mini_app_request(request)
@@ -1429,6 +1876,63 @@ async def api_get_events(request: Request, chat_id: int = Query(...)):
     items = await fetch_chat_events(chat_id)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     return JSONResponse({"events": items, "now": now_str})
+
+
+@app.put("/api/events/{event_id}")
+async def api_update_event(event_id: int, payload: EventEditRequest, request: Request):
+    user = authenticate_mini_app_request(request)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM events WHERE id = ?", (event_id,)) as cur:
+            row = await cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    event = dict(row)
+    await authorize_chat_access(event["chat_id"], user["id"])
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No event fields provided")
+    if event.get("is_missing") and "event_type" in updates:
+        raise HTTPException(status_code=422, detail="Missing event type cannot be changed")
+
+    for field, value in updates.items():
+        value = value.strip()
+        if field in {"start_time", "end_time"}:
+            if value:
+                try:
+                    parsed = datetime.fromisoformat(value.replace("T", " "))
+                except ValueError:
+                    parsed = parse_dt(value)
+                if not parsed:
+                    raise HTTPException(status_code=422, detail=f"Invalid {field}")
+                value = parsed.strftime("%Y-%m-%d %H:%M")
+        updates[field] = value
+
+    if "title" in updates and not updates["title"]:
+        raise HTTPException(status_code=422, detail="Event title cannot be empty")
+
+    agent_fields = []
+    try:
+        loaded_agent_fields = json.loads(event.get("agent_fields") or "[]")
+        if isinstance(loaded_agent_fields, list):
+            agent_fields = [str(field) for field in loaded_agent_fields if field]
+    except (TypeError, json.JSONDecodeError):
+        pass
+    updated_agent_fields = [field for field in agent_fields if field not in updates]
+    if updated_agent_fields != agent_fields:
+        updates["agent_fields"] = json.dumps(updated_agent_fields, ensure_ascii=False)
+
+    set_clause = ", ".join(f"{field} = ?" for field in updates)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            f"UPDATE events SET {set_clause} WHERE id = ? AND chat_id = ?",
+            (*updates.values(), event_id, event["chat_id"]),
+        )
+        await db.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Event not found")
+    return {"ok": True}
 
 
 @app.delete("/api/events/{event_id}")
@@ -1763,6 +2267,11 @@ async def webapp_ui():
             text-align: right;
             align-items: flex-end;
         }
+        .flight-time-date {
+            display: flex;
+            align-items: baseline;
+            gap: 6px;
+        }
         .flight-time {
             font-size: 20px;
             font-weight: 800;
@@ -1789,13 +2298,9 @@ async def webapp_ui():
         }
         .gap-pill {
             display: inline-block;
-            background: rgba(255, 255, 255, 0.14);
-            color: #ffffff;
-            border: 1px dashed rgba(255, 255, 255, 0.55);
-            border-radius: 5px;
-            padding: 1px 5px;
+            color: var(--muted);
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 400;
             line-height: 1.3;
             vertical-align: middle;
         }
@@ -1857,10 +2362,129 @@ async def webapp_ui():
         }
         .actions-row {
             display: flex;
-            flex-wrap: wrap;
-            align-items: center;
+            flex-direction: column;
+            align-items: stretch;
             gap: 7px;
             margin-top: 10px;
+        }
+        .actions-primary-row,
+        .actions-secondary-row {
+            display: flex;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 7px;
+            overflow-x: auto;
+            scrollbar-width: none;
+        }
+        .actions-primary-row::-webkit-scrollbar,
+        .actions-secondary-row::-webkit-scrollbar {
+            display: none;
+        }
+        .actions-row .btn {
+            flex: 0 0 auto;
+        }
+        .actions-secondary-row .btn-info-corner {
+            margin-left: 0;
+        }
+        .actions-secondary-row > :first-child {
+            margin-left: auto;
+        }
+        #edit-modal {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 1100;
+            padding: 14px;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.78);
+        }
+        #edit-modal.open {
+            display: flex;
+        }
+        .edit-panel {
+            display: flex;
+            flex-direction: column;
+            width: min(680px, 100%);
+            max-height: 92vh;
+            max-height: 92dvh;
+            overflow: hidden;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 14px;
+        }
+        .edit-header,
+        .edit-footer {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .edit-header {
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--border);
+        }
+        .edit-title {
+            margin: 0;
+            font-size: 18px;
+        }
+        .edit-fields {
+            display: grid;
+            flex: 1 1 auto;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+            min-height: 0;
+            overflow-y: auto;
+            padding: 12px 2px;
+        }
+        .edit-field {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+            color: var(--muted);
+            font-size: 12px;
+        }
+        .edit-field-wide {
+            grid-column: 1 / -1;
+        }
+        .edit-input {
+            width: 100%;
+            min-height: 38px;
+            padding: 8px 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--card);
+            color: var(--text);
+            font: inherit;
+            font-size: 14px;
+        }
+        .edit-input:focus {
+            outline: 2px solid #38bdf8;
+            outline-offset: 1px;
+        }
+        textarea.edit-input {
+            min-height: 76px;
+            resize: vertical;
+        }
+        .edit-error {
+            min-height: 1.2em;
+            color: #fca5a5;
+            font-size: 12px;
+        }
+        .edit-footer {
+            justify-content: flex-end;
+            padding-top: 10px;
+            border-top: 1px solid var(--border);
+        }
+        @media (max-width: 480px) {
+            .edit-fields {
+                grid-template-columns: 1fr;
+            }
+            .edit-field-wide {
+                grid-column: auto;
+            }
         }
         .info-modal {
             display: none;
@@ -2013,13 +2637,22 @@ async def webapp_ui():
             border-radius: 10px;
             font-size: 14px;
         }
+        .action-status {
+            min-height: 1.2em;
+        }
+        .action-status.status-success {
+            color: #86efac;
+        }
+        .action-status.status-error {
+            color: #fca5a5;
+        }
         #modal {
             display: none;
             position: fixed;
             inset: 0;
             background: rgba(0, 0, 0, 0.85);
             z-index: 999;
-            padding: 16px;
+            padding: 0;
             align-items: center;
             justify-content: center;
             flex-direction: column;
@@ -2027,10 +2660,36 @@ async def webapp_ui():
         #modal.open {
             display: flex;
         }
+        .image-viewer {
+            position: absolute;
+            inset: 0;
+            overflow: auto;
+            overscroll-behavior: contain;
+            touch-action: pan-x pan-y;
+            display: flex;
+            align-items: flex-start;
+            justify-content: flex-start;
+        }
+        .image-controls {
+            position: absolute;
+            z-index: 1;
+            left: 8px;
+            right: 8px;
+            bottom: calc(12px + env(safe-area-inset-bottom));
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 8px;
+            padding: 8px;
+            border-radius: 12px;
+            background: rgba(15, 23, 42, 0.82);
+        }
         #modal img {
-            max-width: 100%;
-            max-height: 82vh;
+            display: block;
+            flex: 0 0 auto;
             border-radius: 10px;
+            user-select: none;
+            -webkit-user-drag: none;
         }
     </style>
 </head>
@@ -2039,11 +2698,20 @@ async def webapp_ui():
     <div class="top-bar">
         <div class="top-title">Маршрут</div>
         <div style="display:flex; gap:8px;">
-            <button class="btn" id="analyze-btn" onclick="analyzeGaps(this)">🧭Анализ</button>
-            <button class="btn btn-ghost" onclick="load()">🔄Обновить</button>
+            <button class="btn btn-ghost" type="button" title="Создать и отправить в этот чат резервную копию всей базы" aria-label="Создать резервную копию всей базы" onclick="createDatabaseBackup(this)">
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+            </button>
+            <button class="btn" id="analyze-btn" title="Проанализировать пробелы в маршруте с помощью ИИ" aria-label="Проанализировать пробелы в маршруте с помощью ИИ" onclick="analyzeGaps(this)">🧭Анализ</button>
+            <button class="btn btn-ghost" type="button" title="Обновить маршрут" aria-label="Обновить маршрут" onclick="refreshRoute(this)">
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M20 7V12H15M19 12A7 7 0 1 1 17.05 7.05L20 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+            </button>
         </div>
     </div>
-    <div id="analyze-status" class="sub" style="margin-bottom:10px;"></div>
+    <div id="action-status" class="sub action-status" style="margin-bottom:10px;"></div>
 
     <details class="past-box" id="past-details">
         <summary id="past-summary">Прошедшие этапы (0)</summary>
@@ -2053,9 +2721,14 @@ async def webapp_ui():
     <div id="upcoming-container">Загрузка маршрута...</div>
 
     <div id="modal" onclick="closeModal()">
-        <img id="modal-img" src="" alt="Вложение" />
-        <div style="margin-top:10px;">
-            <button class="btn btn-ghost" onclick="closeModal()">Закрыть</button>
+        <div class="image-viewer" id="image-viewer" onclick="event.stopPropagation()">
+            <img id="modal-img" src="" alt="Вложение" />
+        </div>
+        <div class="image-controls" onclick="event.stopPropagation()">
+            <button class="btn btn-ghost" title="Уменьшить изображение" aria-label="Уменьшить изображение" onclick="changeImageZoom(-0.25)">−</button>
+            <button class="btn btn-ghost" id="zoom-level" title="Сбросить масштаб" aria-label="Сбросить масштаб" onclick="resetImageZoom()">100%</button>
+            <button class="btn btn-ghost" title="Увеличить изображение" aria-label="Увеличить изображение" onclick="changeImageZoom(0.25)">+</button>
+            <button class="btn btn-ghost" title="Закрыть просмотр вложения" aria-label="Закрыть просмотр вложения" onclick="closeModal()">Закрыть</button>
         </div>
     </div>
     <div id="info-modal" class="info-modal">
@@ -2064,13 +2737,27 @@ async def webapp_ui():
                 <div id="info-title" class="info-title">Рейс</div>
                 <div id="info-sub" class="info-sub"></div>
             </div>
-            <button class="btn-del-top" onclick="closeFlightInfo()">✕</button>
+            <button class="btn-del-top" title="Закрыть информацию о рейсе" aria-label="Закрыть информацию о рейсе" onclick="closeFlightInfo()">✕</button>
         </div>
         <div id="info-body" class="info-body"></div>
         <div class="info-footer">
-            <button id="info-refresh-btn" class="btn btn-ghost">🔄 Обновить данные</button>
-            <button class="btn" onclick="closeFlightInfo()">Закрыть</button>
+            <button id="info-refresh-btn" class="btn btn-ghost" title="Повторно получить данные рейса" aria-label="Повторно получить данные рейса">🔄 Обновить данные</button>
+            <button class="btn" title="Закрыть информацию о рейсе" aria-label="Закрыть информацию о рейсе" onclick="closeFlightInfo()">Закрыть</button>
         </div>
+    </div>
+    <div id="edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title" onclick="if (event.target === this) closeEditEvent()">
+        <form class="edit-panel" onsubmit="saveEventEdit(event)">
+            <div class="edit-header">
+                <h2 id="edit-modal-title" class="edit-title">Редактирование карточки</h2>
+                <button class="btn-del-top" type="button" title="Закрыть редактирование" aria-label="Закрыть редактирование" onclick="closeEditEvent()">✕</button>
+            </div>
+            <div id="edit-fields" class="edit-fields"></div>
+            <div id="edit-error" class="edit-error" role="alert"></div>
+            <div class="edit-footer">
+                <button class="btn btn-ghost" type="button" onclick="closeEditEvent()">Закрыть</button>
+                <button id="edit-save-btn" class="btn" type="submit">Сохранить</button>
+            </div>
+        </form>
     </div>
 
     <script>
@@ -2138,7 +2825,166 @@ async def webapp_ui():
                 .replace(/"/g, '&quot;');
         }
 
+        const EDIT_FIELDS = [
+            { key: 'event_type', label: 'Тип события', type: 'select', options: [
+                ['hotel', 'Отель / проживание'], ['flight', 'Авиарейс'], ['cruise', 'Круиз'],
+                ['train_bus', 'Поезд / автобус'], ['transfer', 'Трансфер'], ['activity', 'Мероприятие']
+            ] },
+            { key: 'title', label: 'Название', wide: true },
+            { key: 'start_time', label: 'Начало', type: 'datetime-local' },
+            { key: 'end_time', label: 'Окончание', type: 'datetime-local' },
+            { key: 'location', label: 'Место / пункт отправления' },
+            { key: 'origin_code', label: 'Код отправления' },
+            { key: 'dest_location', label: 'Место / пункт назначения' },
+            { key: 'dest_code', label: 'Код назначения' },
+            { key: 'terminal', label: 'Терминал вылета / платформа' },
+            { key: 'arrival_terminal', label: 'Терминал прибытия' },
+            { key: 'gate', label: 'Выход / путь' },
+            { key: 'seat', label: 'Посадочное место' },
+            { key: 'boarding_door', label: 'Дверь посадки' },
+            { key: 'duration', label: 'Длительность' },
+            { key: 'carrier', label: 'Авиакомпания / перевозчик' },
+            { key: 'aircraft_or_vessel', label: 'Транспорт / судно' },
+            { key: 'booking_code', label: 'Номер бронирования' },
+            { key: 'flight_number', label: 'Номер рейса / транспорта' },
+            { key: 'notes', label: 'Заметки', type: 'textarea', wide: true },
+            { key: 'reason', label: 'Причина пробела', type: 'textarea', wide: true, missingOnly: true }
+        ];
+
+        function dateTimeLocalValue(value) {
+            const date = parseLocalDate(value);
+            if (!date) return '';
+            const pad = (part) => String(part).padStart(2, '0');
+            return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+        }
+
+        function setActionStatus(message, state = '') {
+            const statusEl = document.getElementById('action-status');
+            if (!statusEl) return;
+            statusEl.textContent = message;
+            statusEl.className = `sub action-status${state ? ` status-${state}` : ''}`;
+        }
+
+        function actionErrorMessage(response, fallback) {
+            if (response.status === 429) return 'Слишком частые запросы. Попробуйте позже.';
+            return `${fallback} (ошибка ${response.status})`;
+        }
+
         let modalObjectUrl = null;
+        let modalImageZoom = 1;
+        let modalImageBaseSize = null;
+        let modalPinchStartDistance = 0;
+        let modalPinchStartZoom = 1;
+        let modalPinchInProgress = false;
+        let modalLastTapAt = 0;
+
+        function fitModalImage() {
+            const image = document.getElementById('modal-img');
+            const viewer = document.getElementById('image-viewer');
+            if (!image.naturalWidth || !image.naturalHeight) return;
+            const fitScale = Math.min(
+                viewer.clientWidth / image.naturalWidth,
+                viewer.clientHeight / image.naturalHeight,
+                1
+            );
+            modalImageBaseSize = {
+                width: image.naturalWidth * fitScale,
+                height: image.naturalHeight * fitScale
+            };
+            updateModalImageSize();
+        }
+
+        function updateModalImageSize() {
+            if (!modalImageBaseSize) return;
+            const image = document.getElementById('modal-img');
+            const viewer = document.getElementById('image-viewer');
+            const width = modalImageBaseSize.width * modalImageZoom;
+            const height = modalImageBaseSize.height * modalImageZoom;
+            image.style.width = `${width}px`;
+            image.style.height = `${height}px`;
+            image.style.marginLeft = `${Math.max(0, (viewer.clientWidth - width) / 2)}px`;
+            image.style.marginTop = `${Math.max(0, (viewer.clientHeight - height) / 2)}px`;
+            document.getElementById('zoom-level').textContent = `${Math.round(modalImageZoom * 100)}%`;
+        }
+
+        function changeImageZoom(delta) {
+            modalImageZoom = Math.min(4, Math.max(0.5, modalImageZoom + delta));
+            updateModalImageSize();
+        }
+
+        function resetImageZoom() {
+            modalImageZoom = 1;
+            updateModalImageSize();
+        }
+
+        function touchDistance(touches) {
+            const dx = touches[0].clientX - touches[1].clientX;
+            const dy = touches[0].clientY - touches[1].clientY;
+            return Math.hypot(dx, dy);
+        }
+
+        function handleImageTouchStart(event) {
+            if (event.touches.length !== 2) return;
+            event.preventDefault();
+            modalPinchInProgress = true;
+            modalPinchStartDistance = touchDistance(event.touches);
+            modalPinchStartZoom = modalImageZoom;
+            modalLastTapAt = 0;
+        }
+
+        function handleImageTouchMove(event) {
+            if (event.touches.length !== 2 || !modalPinchStartDistance) return;
+            event.preventDefault();
+
+            const viewer = document.getElementById('image-viewer');
+            const image = document.getElementById('modal-img');
+            const rect = image.getBoundingClientRect();
+            const focusX = (event.touches[0].clientX + event.touches[1].clientX) / 2;
+            const focusY = (event.touches[0].clientY + event.touches[1].clientY) / 2;
+            const relativeX = rect.width ? (focusX - rect.left) / rect.width : 0.5;
+            const relativeY = rect.height ? (focusY - rect.top) / rect.height : 0.5;
+            const oldPointX = rect.left + relativeX * rect.width;
+            const oldPointY = rect.top + relativeY * rect.height;
+
+            modalImageZoom = Math.min(4, Math.max(0.5,
+                modalPinchStartZoom * touchDistance(event.touches) / modalPinchStartDistance
+            ));
+            updateModalImageSize();
+
+            const newRect = image.getBoundingClientRect();
+            viewer.scrollLeft += newRect.left + relativeX * newRect.width - oldPointX;
+            viewer.scrollTop += newRect.top + relativeY * newRect.height - oldPointY;
+        }
+
+        function handleImageTouchEnd(event) {
+            if (modalPinchInProgress) {
+                if (!event.touches.length) {
+                    modalPinchInProgress = false;
+                    modalPinchStartDistance = 0;
+                }
+                return;
+            }
+            if (event.changedTouches.length !== 1 || event.touches.length) return;
+
+            const now = Date.now();
+            if (now - modalLastTapAt < 300) {
+                event.preventDefault();
+                modalImageZoom = modalImageZoom > 1 ? 1 : 2;
+                updateModalImageSize();
+                modalLastTapAt = 0;
+            } else {
+                modalLastTapAt = now;
+            }
+        }
+
+        const imageViewer = document.getElementById('image-viewer');
+        imageViewer.addEventListener('touchstart', handleImageTouchStart, { passive: false });
+        imageViewer.addEventListener('touchmove', handleImageTouchMove, { passive: false });
+        imageViewer.addEventListener('touchend', handleImageTouchEnd, { passive: false });
+        imageViewer.addEventListener('touchcancel', () => {
+            modalPinchInProgress = false;
+            modalPinchStartDistance = 0;
+        });
 
         async function openImg(fileId) {
             const response = await apiFetch(`/api/file/${encodeURIComponent(fileId)}`);
@@ -2146,27 +2992,194 @@ async def webapp_ui():
             const blob = await response.blob();
             if (modalObjectUrl) URL.revokeObjectURL(modalObjectUrl);
             modalObjectUrl = URL.createObjectURL(blob);
-            document.getElementById('modal-img').src = modalObjectUrl;
+            const image = document.getElementById('modal-img');
+            image.onload = fitModalImage;
+            modalImageZoom = 1;
+            modalImageBaseSize = null;
+            image.src = modalObjectUrl;
             document.getElementById('modal').classList.add('open');
+            if (tg && tg.BackButton && tg.BackButton.show) tg.BackButton.show();
+            if (image.complete) fitModalImage();
         }
 
         function closeModal() {
             document.getElementById('modal').classList.remove('open');
-            document.getElementById('modal-img').src = '';
+            if (tg && tg.BackButton && tg.BackButton.hide) tg.BackButton.hide();
+            const image = document.getElementById('modal-img');
+            image.src = '';
+            image.style.width = '';
+            image.style.height = '';
+            image.style.marginLeft = '';
+            image.style.marginTop = '';
+            modalImageBaseSize = null;
             if (modalObjectUrl) URL.revokeObjectURL(modalObjectUrl);
             modalObjectUrl = null;
         }
 
-        async function deleteEvent(id) {
-            const res = await apiFetch(`/api/events/${id}`, { method: 'DELETE' });
-            if (res.ok) await load();
+        if (tg && tg.BackButton && tg.BackButton.onClick) {
+            tg.BackButton.onClick(() => {
+                if (document.getElementById('modal').classList.contains('open')) closeModal();
+            });
+        }
+
+        let currentEditEventId = null;
+        let currentEditEvent = null;
+
+        function openEditEvent(id) {
+            const event = (window.__LAST_EVENTS__ || []).find(item => Number(item.id) === Number(id));
+            if (!event) {
+                setActionStatus('Не удалось найти карточку для редактирования.', 'error');
+                return;
+            }
+            currentEditEventId = Number(id);
+            currentEditEvent = event;
+            document.getElementById('edit-modal-title').textContent = event.is_missing
+                ? 'Редактирование карточки пробела'
+                : 'Редактирование карточки';
+            const fields = EDIT_FIELDS.filter(field => !field.missingOnly || event.is_missing);
+            document.getElementById('edit-fields').innerHTML = fields.map(field => {
+                const rawValue = field.key === 'reason'
+                    ? (event.reason || event.notes || '')
+                    : (event[field.key] || '');
+                const value = field.type === 'datetime-local'
+                    ? dateTimeLocalValue(rawValue)
+                    : String(rawValue);
+                let control;
+                if (field.type === 'select') {
+                    control = `<select class="edit-input" data-edit-field="${field.key}">${field.options.map(([key, label]) =>
+                        `<option value="${key}"${String(rawValue) === key ? ' selected' : ''}>${label}</option>`
+                    ).join('')}</select>`;
+                } else if (field.type === 'textarea') {
+                    control = `<textarea class="edit-input" data-edit-field="${field.key}">${esc(value)}</textarea>`;
+                } else {
+                    control = `<input class="edit-input" type="${field.type || 'text'}" data-edit-field="${field.key}" value="${esc(value)}" />`;
+                }
+                return `<label class="edit-field${field.wide ? ' edit-field-wide' : ''}">${field.label}${control}</label>`;
+            }).join('');
+            document.getElementById('edit-error').textContent = '';
+            document.getElementById('edit-modal').classList.add('open');
+            const firstField = document.querySelector('#edit-fields [data-edit-field]');
+            if (firstField) firstField.focus();
+        }
+
+        function closeEditEvent() {
+            document.getElementById('edit-modal').classList.remove('open');
+            currentEditEventId = null;
+            currentEditEvent = null;
+        }
+
+        async function saveEventEdit(event) {
+            event.preventDefault();
+            if (!currentEditEventId) return;
+            const saveBtn = document.getElementById('edit-save-btn');
+            const errorEl = document.getElementById('edit-error');
+            const payload = {};
+            document.querySelectorAll('#edit-fields [data-edit-field]').forEach(field => {
+                const key = field.dataset.editField;
+                const definition = EDIT_FIELDS.find(item => item.key === key);
+                const originalRaw = key === 'reason'
+                    ? (currentEditEvent.reason || currentEditEvent.notes || '')
+                    : (currentEditEvent[key] || '');
+                const originalValue = definition.type === 'datetime-local'
+                    ? dateTimeLocalValue(originalRaw)
+                    : String(originalRaw);
+                const value = field.type === 'datetime-local'
+                    ? field.value.replace('T', ' ')
+                    : field.value;
+                if (field.value !== originalValue) payload[key] = value;
+            });
+            if (!Object.keys(payload).length) {
+                closeEditEvent();
+                setActionStatus('Изменений нет.', 'success');
+                return;
+            }
+            saveBtn.disabled = true;
+            errorEl.textContent = '';
+            setActionStatus('Сохраняю изменения карточки...');
+            try {
+                const response = await apiFetch(`/api/events/${currentEditEventId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!response.ok) {
+                    errorEl.textContent = response.status === 403
+                        ? 'Нет прав на изменение этой карточки.'
+                        : 'Не удалось сохранить. Проверьте поля и попробуйте ещё раз.';
+                    setActionStatus('Изменения не сохранены.', 'error');
+                    return;
+                }
+                closeEditEvent();
+                const loaded = await load();
+                setActionStatus(
+                    loaded ? 'Изменения сохранены.' : 'Изменения сохранены, но маршрут не удалось обновить.',
+                    loaded ? 'success' : 'error'
+                );
+            } catch (_) {
+                if (document.getElementById('edit-modal').classList.contains('open')) {
+                    errorEl.textContent = 'Не удалось сохранить. Проверьте соединение и попробуйте ещё раз.';
+                }
+                setActionStatus('Не удалось сохранить изменения. Проверьте соединение.', 'error');
+            } finally {
+                saveBtn.disabled = false;
+            }
+        }
+
+        async function deleteEvent(id, btnEl) {
+            if (btnEl) btnEl.disabled = true;
+            setActionStatus('Удаляю карточку...');
+            try {
+                const res = await apiFetch(`/api/events/${id}`, { method: 'DELETE' });
+                if (!res.ok) {
+                    setActionStatus(actionErrorMessage(res, 'Не удалось удалить карточку'), 'error');
+                    return;
+                }
+                const loaded = await load();
+                setActionStatus(
+                    loaded ? 'Карточка удалена.' : 'Карточка удалена, но список не удалось обновить.',
+                    loaded ? 'success' : 'error'
+                );
+            } catch (_) {
+                setActionStatus('Не удалось удалить карточку. Проверьте соединение.', 'error');
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
         }
 
         async function refreshCard(id, btnEl) {
             if (btnEl) btnEl.disabled = true;
+            setActionStatus('Обновляю данные карточки...');
             try {
                 const res = await apiFetch(`/api/events/${id}/refresh`, { method: 'POST' });
-                if (res.ok) await load();
+                if (!res.ok) {
+                    setActionStatus(actionErrorMessage(res, 'Не удалось обновить карточку'), 'error');
+                    return false;
+                }
+                const loaded = await load();
+                setActionStatus(
+                    loaded ? 'Данные карточки обновлены.' : 'Данные обновлены, но список не удалось перезагрузить.',
+                    loaded ? 'success' : 'error'
+                );
+                return loaded;
+            } catch (_) {
+                setActionStatus('Не удалось обновить карточку. Проверьте соединение.', 'error');
+                return false;
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        }
+
+        async function refreshRoute(btnEl) {
+            if (btnEl) btnEl.disabled = true;
+            setActionStatus('Обновляю маршрут...');
+            try {
+                const loaded = await load();
+                setActionStatus(
+                    loaded ? 'Маршрут обновлён.' : 'Не удалось обновить маршрут.',
+                    loaded ? 'success' : 'error'
+                );
+            } catch (_) {
+                setActionStatus('Не удалось обновить маршрут. Проверьте соединение.', 'error');
             } finally {
                 if (btnEl) btnEl.disabled = false;
             }
@@ -2184,7 +3197,7 @@ async def webapp_ui():
             const clean = String(rawVal || '').trim();
             if (!clean) return `<span class="gap-pill">? ${esc(missingLabel)}</span>`;
             if (agentFields.has(fieldName)) {
-                return `<span class="agent-pill">~ ${esc(clean)}</span>`;
+                return `<span class="agent-pill">${esc(clean)}</span>`;
             }
             return esc(clean);
         }
@@ -2286,19 +3299,19 @@ async def webapp_ui():
 
             const refreshBtn = document.getElementById('info-refresh-btn');
             refreshBtn.onclick = async () => {
-                await refreshCard(ev.id, refreshBtn);
-                await load();
-                openFlightInfo(ev.id);
+                if (await refreshCard(ev.id, refreshBtn)) openFlightInfo(ev.id);
             };
 
             document.getElementById('info-modal').classList.add('open');
         }
 
         async function analyzeGaps(btnEl) {
-            if (!chatId) return;
-            const statusEl = document.getElementById('analyze-status');
+            if (!chatId) {
+                setActionStatus('Не удалось определить чат для анализа.', 'error');
+                return;
+            }
             if (btnEl) btnEl.disabled = true;
-            if (statusEl) statusEl.textContent = 'Анализирую маршрут...';
+            setActionStatus('Анализирую маршрут...');
             try {
                 const res = await apiFetch('/api/analyze-gaps', {
                     method: 'POST',
@@ -2307,16 +3320,45 @@ async def webapp_ui():
                 });
                 const data = await res.json();
                 if (!res.ok) {
-                    if (statusEl) statusEl.textContent = 'Ошибка анализа маршрута';
+                    setActionStatus(actionErrorMessage(res, 'Ошибка анализа маршрута'), 'error');
                     return;
                 }
                 const list = Array.isArray(data.created) ? data.created : [];
-                if (statusEl) {
-                    statusEl.textContent = list.length
+                setActionStatus(
+                    list.length
                         ? `Создано карточек пробелов: ${list.length} — ${list.map(x => x.title).join('; ')}`
-                        : 'Новых пробелов не найдено.';
-                }
+                        : 'Новых пробелов не найдено.',
+                    'success'
+                );
                 await load();
+            } catch (_) {
+                setActionStatus('Ошибка анализа маршрута. Проверьте соединение.', 'error');
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        }
+
+        async function createDatabaseBackup(btnEl) {
+            if (!chatId) {
+                setActionStatus('Не удалось определить чат для резервной копии.', 'error');
+                return;
+            }
+            if (btnEl) btnEl.disabled = true;
+            setActionStatus('Создаю резервную копию базы...');
+            try {
+                const res = await apiFetch('/api/database/backup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chat_id: Number(chatId) }),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    setActionStatus(actionErrorMessage(res, 'Не удалось создать резервную копию'), 'error');
+                    return;
+                }
+                setActionStatus(`Резервная копия ${data.filename} отправлена в этот чат.`, 'success');
+            } catch (_) {
+                setActionStatus('Не удалось создать резервную копию. Проверьте соединение.', 'error');
             } finally {
                 if (btnEl) btnEl.disabled = false;
             }
@@ -2325,14 +3367,20 @@ async def webapp_ui():
         function renderCard(ev, isCurrent) {
             if (ev.is_missing) {
                 const reasonText = ev.reason || ev.notes || '';
+                const editBtn = ev.id
+                    ? `<button class="btn btn-ghost" title="Редактировать карточку пробела" aria-label="Редактировать карточку пробела" onclick="openEditEvent(${ev.id})">✏️</button>`
+                    : '';
                 const delBtn = ev.id
-                    ? `<div class="actions-row"><button class="btn btn-ghost" title="Удалить" onclick="deleteEvent(${ev.id})">🗑 Удалить</button></div>`
+                    ? `<button class="btn btn-ghost" title="Удалить карточку пробела" aria-label="Удалить карточку пробела" onclick="deleteEvent(${ev.id}, this)">🗑 Удалить</button>`
+                    : '';
+                const actionsHtml = ev.id
+                    ? `<div class="actions-row"><div class="actions-secondary-row">${editBtn}${delBtn}</div></div>`
                     : '';
                 return `
                     <div class="card gap-white" data-event-id="${ev.id || ''}">
                         <div class="main-title">${esc(ev.title)}</div>
                         ${reasonText ? `<div class="sub">${esc(reasonText)}</div>` : ''}
-                        ${delBtn}
+                        ${actionsHtml}
                     </div>
                 `;
             }
@@ -2352,7 +3400,7 @@ async def webapp_ui():
                 const clean = String(rawVal || '').trim();
                 if (!clean) return gapTag(missingLabel);
                 if (agentFields.has(fieldName)) {
-                    return `<span class="agent-pill" title="Дополнено агентом">~ ${esc(clean)}</span>`;
+                    return `<span class="agent-pill" title="Дополнено агентом">${esc(clean)}</span>`;
                 }
                 return esc(clean);
             };
@@ -2416,7 +3464,7 @@ async def webapp_ui():
                 const depTimeHtml = s ? esc(fmtTime(s)) : gapTag('время');
                 const depDateHtml = s ? esc(fmtDayMonth(s)) : gapTag('дата');
                 const depAirportHtml = depAirportRaw ? esc(depAirportRaw) : gapTag('аэропорт');
-                const depCodeTermHtml = `${fieldVal('origin_code', depCodeRaw, 'код')} · ${fieldVal('terminal', depTermRaw, 'терм.')}`;
+                const depCodeTermHtml = `${fieldVal('origin_code', depCodeRaw, 'код')} · ${fieldVal('terminal', depTermRaw, 'терм.')} · ${fieldVal('seat', ev.seat, 'место')}`;
 
                 const arrTimeHtml = e ? esc(fmtTime(e)) : gapTag('время');
                 const arrDateHtml = e ? esc(fmtDayMonth(e)) : gapTag('дата');
@@ -2430,8 +3478,10 @@ async def webapp_ui():
                     <div class="flight-top-meta">${carrierHtml} · ${flightNumHtml}</div>
                     <div class="flight-grid">
                         <div class="flight-col">
-                            <div class="flight-time">${depTimeHtml}</div>
-                            <div class="flight-date">${depDateHtml}</div>
+                            <div class="flight-time-date">
+                                <div class="flight-time">${depTimeHtml}</div>
+                                <div class="flight-date">${depDateHtml}</div>
+                            </div>
                             <div class="flight-airport-name">${depAirportHtml}</div>
                             <div class="flight-code">${depCodeTermHtml}</div>
                         </div>
@@ -2440,8 +3490,10 @@ async def webapp_ui():
                             <div class="flight-line"></div>
                         </div>
                         <div class="flight-col right">
-                            <div class="flight-time">${arrTimeHtml}</div>
-                            <div class="flight-date">${arrDateHtml}</div>
+                            <div class="flight-time-date">
+                                <div class="flight-time">${arrTimeHtml}</div>
+                                <div class="flight-date">${arrDateHtml}</div>
+                            </div>
                             <div class="flight-airport-name">${arrAirportHtml}</div>
                             <div class="flight-code">${arrCodeTermHtml}</div>
                         </div>
@@ -2504,8 +3556,10 @@ async def webapp_ui():
                     <div class="card-meta-line">${carrierHtml} · ${numHtml}</div>
                     <div class="flight-grid">
                         <div class="flight-col">
-                            <div class="flight-time">${s ? esc(fmtTime(s)) : gapTag('время')}</div>
-                            <div class="flight-date">${s ? esc(fmtDayMonth(s)) : gapTag('дата')}</div>
+                            <div class="flight-time-date">
+                                <div class="flight-time">${s ? esc(fmtTime(s)) : gapTag('время')}</div>
+                                <div class="flight-date">${s ? esc(fmtDayMonth(s)) : gapTag('дата')}</div>
+                            </div>
                             <div class="flight-airport-name">${depStationRaw ? esc(depStationRaw) : gapTag('откуда')}</div>
                             <div class="flight-code">Платф. ${platHtml}</div>
                         </div>
@@ -2514,8 +3568,10 @@ async def webapp_ui():
                             <div class="flight-line"></div>
                         </div>
                         <div class="flight-col right">
-                            <div class="flight-time">${e ? esc(fmtTime(e)) : gapTag('время')}</div>
-                            <div class="flight-date">${e ? esc(fmtDayMonth(e)) : gapTag('дата')}</div>
+                            <div class="flight-time-date">
+                                <div class="flight-time">${e ? esc(fmtTime(e)) : gapTag('время')}</div>
+                                <div class="flight-date">${e ? esc(fmtDayMonth(e)) : gapTag('дата')}</div>
+                            </div>
                             <div class="flight-airport-name">${arrStationRaw ? esc(arrStationRaw) : gapTag('куда')}</div>
                             <div class="flight-code">Путь ${gateHtml}</div>
                         </div>
@@ -2527,24 +3583,34 @@ async def webapp_ui():
                     </div>
                 `;
             } else if (ev.event_type === 'transfer') {
-                const carrierHtml = fieldVal('carrier', ev.carrier, 'служба');
-                const vehicleHtml = fieldVal('aircraft_or_vessel', ev.aircraft_or_vessel, 'транспорт');
-                const durHtml = fieldVal('duration', ev.duration, 'в пути');
-                const fromHtml = fieldVal('location', ev.location, 'откуда');
-                const toHtml = fieldVal('dest_location', ev.dest_location, 'куда');
-                const startText = s ? `${fmtDayMonth(s)} в ${fmtTime(s)}` : gapTag('время подачи');
+                const transferFields = [
+                    ['start_time', 'Подача', s ? `${fmtDayMonth(s)} в ${fmtTime(s)}` : ev.start_time],
+                    ['end_time', 'Завершение', e ? `${fmtDayMonth(e)} в ${fmtTime(e)}` : ev.end_time],
+                    ['location', 'Откуда', ev.location],
+                    ['origin_code', 'Код отправления', ev.origin_code],
+                    ['dest_location', 'Куда', ev.dest_location],
+                    ['dest_code', 'Код назначения', ev.dest_code],
+                    ['terminal', 'Терминал', ev.terminal],
+                    ['arrival_terminal', 'Терминал прибытия', ev.arrival_terminal],
+                    ['gate', 'Гейт / платформа', ev.gate],
+                    ['seat', 'Место', ev.seat],
+                    ['boarding_door', 'Посадка', ev.boarding_door],
+                    ['duration', 'В пути', ev.duration],
+                    ['carrier', 'Служба', ev.carrier],
+                    ['aircraft_or_vessel', 'Транспорт', ev.aircraft_or_vessel],
+                    ['booking_code', 'Бронь', ev.booking_code],
+                    ['flight_number', 'Номер рейса / заказа', ev.flight_number],
+                    ['notes', 'Заметки', ev.notes],
+                ];
+                const detailsHtml = transferFields.map(([fieldName, label, value]) => {
+                    const clean = String(value || '').trim();
+                    if (!clean) return '';
+                    return `<div class="card-kv-row"><span><span class="card-kv-label">${label}:</span> ${fieldVal(fieldName, clean, label)}</span></div>`;
+                }).join('');
 
                 bodyHtml = `
                     <div class="main-title">🚕 ${esc(ev.title)}</div>
-                    <div class="card-meta-line">${carrierHtml} · ${vehicleHtml}</div>
-                    <div class="card-kv-row">
-                        <span><span class="card-kv-label">Подача:</span> ${startText}</span>
-                        <span>·</span>
-                        <span><span class="card-kv-label">В пути:</span> ${durHtml}</span>
-                    </div>
-                    <div class="card-kv-row">
-                        <span><span class="card-kv-label">Маршрут:</span> ${fromHtml} → ${toHtml}</span>
-                    </div>
+                    ${detailsHtml}
                 `;
             } else {
                 const startPart = s ? `${fmtDayMonth(s)} · ${fmtTime(s)}` : gapTag('время');
@@ -2598,21 +3664,28 @@ async def webapp_ui():
             }
 
             const fileBtns = fileIds.map((fid, idx) => {
-                const label = fileIds.length > 1 ? `🎫 Скрин ${idx + 1}` : '🎫 Билет / Скрин';
-                return `<button class="btn" onclick="openImg('${esc(fid)}')">${label}</button>`;
+                const label = fileIds.length > 1 ? `🖼 Скрин ${idx + 1}` : '🖼 Скрин';
+                return `<button class="btn" title="Открыть вложение" aria-label="${label}" onclick="openImg('${esc(fid)}')">${label}</button>`;
             }).join('');
 
             const mapBtn = ev.maps_url
-                ? `<a class="btn" href="${esc(ev.maps_url)}" target="_blank" rel="noopener">📍 Карта</a>`
+                ? `<a class="btn" href="${esc(ev.maps_url)}" target="_blank" rel="noopener" title="Открыть место на карте" aria-label="Открыть место на карте">📍 Карта</a>`
                 : '';
 
-            const refreshBtn = `<button class="btn btn-ghost" title="Обновить данные" onclick="refreshCard(${ev.id}, this)">🔄</button>`;
+            const refreshBtn = `<button class="btn btn-ghost" title="Обновить данные карточки с помощью ИИ" aria-label="Обновить данные карточки с помощью ИИ" onclick="refreshCard(${ev.id}, this)">🔄</button>`;
             const infoBtn = ev.event_type === 'flight'
-                ? `<button class="btn btn-info-corner" title="Информация о рейсе" onclick="openFlightInfo(${ev.id})">ⓘ</button>`
+                ? `<button class="btn btn-info-corner" title="Информация о рейсе" aria-label="Информация о рейсе" onclick="openFlightInfo(${ev.id})">ⓘ</button>`
                 : '';
             const delBtn = ev.id
-                ? `<button class="btn btn-ghost" title="Удалить событие" onclick="deleteEvent(${ev.id})">🗑</button>`
+                ? `<button class="btn btn-ghost" title="Удалить событие" aria-label="Удалить событие" onclick="deleteEvent(${ev.id}, this)">🗑</button>`
                 : '';
+            const editBtn = ev.id
+                ? `<button class="btn btn-ghost" title="Редактировать карточку" aria-label="Редактировать карточку" onclick="openEditEvent(${ev.id})">✏️</button>`
+                : '';
+            const primaryActions = fileBtns || mapBtn
+                ? `<div class="actions-primary-row">${fileBtns}${mapBtn}</div>`
+                : '';
+            const secondaryActions = `<div class="actions-secondary-row">${refreshBtn}${editBtn}${infoBtn}${delBtn}</div>`;
 
             const badges = [];
             if (isCurrent) badges.push('<span class="badge badge-now">БЛИЖАЙШЕЕ</span>');
@@ -2627,11 +3700,8 @@ async def webapp_ui():
                     ${notesHtml}
                     ${overlapHtml}
                     <div class="actions-row">
-                        ${fileBtns}
-                        ${mapBtn}
-                        ${refreshBtn}
-                        ${infoBtn}
-                        ${delBtn}
+                        ${primaryActions}
+                        ${secondaryActions}
                     </div>
                 </div>
             `;
@@ -2644,15 +3714,23 @@ async def webapp_ui():
 
             if (!chatId) {
                 upEl.innerHTML = '<div class="empty">Не определён chat_id. Откройте приложение из чата поездки.</div>';
-                return;
+                return false;
             }
 
-            const res = await apiFetch(`/api/events?chat_id=${encodeURIComponent(chatId)}`);
+            let res;
+            try {
+                res = await apiFetch(`/api/events?chat_id=${encodeURIComponent(chatId)}`);
+            } catch (_) {
+                upEl.innerHTML = '<div class="empty">Не удалось загрузить маршрут. Проверьте соединение.</div>';
+                return false;
+            }
             if (!res.ok) {
                 upEl.innerHTML = res.status === 403
                     ? '<div class="empty">Доступ к маршруту есть только у администратора чата.</div>'
-                    : '<div class="empty">Не удалось загрузить маршрут. Откройте приложение из Telegram.</div>';
-                return;
+                    : res.status === 401
+                        ? '<div class="empty">Не удалось подтвердить сессию Telegram (возможно, она истекла). Закройте приложение и откройте его заново из чата.</div>'
+                        : '<div class="empty">Не удалось загрузить маршрут. Попробуйте обновить приложение позже.</div>';
+                return false;
             }
             const data = await res.json();
             const list = Array.isArray(data.events) ? data.events : [];
@@ -2691,6 +3769,7 @@ async def webapp_ui():
             upEl.innerHTML = upcoming.length
                 ? upcoming.map((ev, idx) => renderCard(ev, idx === firstRealIdx)).join('')
                 : '<div class="empty">Пока нет предстоящих событий. Кидайте скрины или текст в чат!</div>';
+            return true;
         }
 
         load();
