@@ -3,15 +3,18 @@
 # ==============================================================================
 # cloudflared tunnel --url http://localhost:8000
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote_plus
 import traceback
 import aiosqlite
 import httpx
@@ -19,7 +22,7 @@ import uvicorn
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from google import genai
 from google.genai import types as genai_types
@@ -95,11 +98,107 @@ class AnalyzeGapsRequest(BaseModel):
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 app = FastAPI(title="Trip Timeline Mini App")
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+gemini_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=genai_types.HttpOptions(api_version="v1beta"),
+)
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok"}
+
+
+MAX_INIT_DATA_AGE_SECONDS = 30 * 60
+RAW_MESSAGE_RETENTION_DAYS = 60
+_API_RATE_LIMITS = {"analyze-gaps": 30, "refresh": 10}
+_api_request_times: dict[tuple[int, str], float] = {}
+
+
+def validate_telegram_init_data(init_data: str) -> dict[str, Any]:
+    if not init_data or len(init_data) > 8192:
+        raise HTTPException(status_code=401, detail="Invalid Telegram authorization")
+
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True, max_num_fields=50)
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate initData fields")
+        supplied_hash = fields.pop("hash")
+        data_check_string = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_hash, supplied_hash.lower()):
+            raise ValueError("Invalid initData signature")
+
+        auth_date = int(fields["auth_date"])
+        now = int(time.time())
+        if auth_date > now + 30 or now - auth_date > MAX_INIT_DATA_AGE_SECONDS:
+            raise ValueError("Expired initData")
+
+        user = json.loads(fields["user"])
+        if not isinstance(user, dict) or isinstance(user.get("id"), bool):
+            raise ValueError("Invalid Telegram user")
+        user_id = int(user["id"])
+        if user_id <= 0:
+            raise ValueError("Invalid Telegram user")
+        user["id"] = user_id
+        return user
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=401, detail="Invalid or expired Telegram authorization")
+
+
+def authenticate_mini_app_request(request: Request) -> dict[str, Any]:
+    return validate_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+
+
+async def authorize_chat_access(chat_id: int, user_id: int) -> None:
+    if chat_id == user_id:
+        return
+    if chat_id > 0:
+        raise HTTPException(status_code=403, detail="Access to this chat is not allowed")
+
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except Exception as exc:
+        logger.warning("Could not verify group admin chat=%s user=%s: %s", chat_id, user_id, exc)
+        raise HTTPException(status_code=403, detail="Group administrator access required")
+
+    status = getattr(member.status, "value", member.status)
+    if status not in {"administrator", "creator"}:
+        raise HTTPException(status_code=403, detail="Group administrator access required")
+
+
+def enforce_api_rate_limit(user_id: int, action: str) -> None:
+    cooldown = _API_RATE_LIMITS[action]
+    now = time.monotonic()
+    key = (user_id, action)
+    previous = _api_request_times.get(key)
+    if previous is not None and now - previous < cooldown:
+        retry_after = max(1, int(cooldown - (now - previous)))
+        raise HTTPException(
+            status_code=429,
+            detail="Please wait before repeating this operation",
+            headers={"Retry-After": str(retry_after)},
+        )
+    _api_request_times[key] = now
+    if len(_api_request_times) > 10000:
+        expired = [key for key, timestamp in _api_request_times.items() if now - timestamp > 3600]
+        for expired_key in expired:
+            del _api_request_times[expired_key]
+
+
+def event_contains_file_id(event: dict[str, Any], file_id: str) -> bool:
+    for field in ("file_id", "source_file_id"):
+        if str(event.get(field) or "") == file_id:
+            return True
+    for field in ("file_ids", "source_file_ids_json"):
+        try:
+            values = json.loads(event.get(field) or "[]")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(values, list) and file_id in {str(value) for value in values}:
+            return True
+    return False
 
 
 # ==============================================================================
@@ -921,9 +1020,7 @@ def make_open_app_kb(chat_type: str, chat_id: int) -> InlineKeyboardMarkup:
     if chat_type == "private":
         btn = InlineKeyboardButton(text="🗺 Открыть маршрут", web_app=WebAppInfo(url=url))
     else:
-        kind = "m" if chat_id < 0 else "p"
-        clean_num = str(abs(chat_id))
-        start_url = f"https://t.me/{BOT_USERNAME}/{MINI_APP_SHORT_NAME}?startapp=c_{clean_num}_{kind}"
+        start_url = f"https://t.me/{BOT_USERNAME}/{MINI_APP_SHORT_NAME}?startapp=c_{chat_id}"
         btn = InlineKeyboardButton(text="🗺 Открыть маршрут", url=start_url)
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
@@ -1180,8 +1277,8 @@ async def cache_incoming_message(message: types.Message):
                 now_iso,
             ),
         )
-        # Очистка сообщений старше 14 дней
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+        # Очистка сообщений старше установленного срока хранения
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=RAW_MESSAGE_RETENTION_DAYS)).isoformat()
         await db.execute("DELETE FROM raw_messages WHERE created_at < ?", (cutoff,))
         await db.commit()
 
@@ -1259,7 +1356,11 @@ async def on_message_reaction(event: types.MessageReactionUpdated):
 # ГЛАВА 8. REST API ДЛЯ MINI APP
 # ==============================================================================
 @app.post("/api/analyze-gaps")
-async def api_analyze_gaps(payload: AnalyzeGapsRequest):
+async def api_analyze_gaps(payload: AnalyzeGapsRequest, request: Request):
+    user = authenticate_mini_app_request(request)
+    await authorize_chat_access(payload.chat_id, user["id"])
+    enforce_api_rate_limit(user["id"], "analyze-gaps")
+
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
@@ -1322,16 +1423,30 @@ async def api_analyze_gaps(payload: AnalyzeGapsRequest):
     return {"ok": True, "created_count": len(created), "created": created}
 
 @app.get("/api/events")
-async def api_get_events(chat_id: int = Query(...)):
+async def api_get_events(request: Request, chat_id: int = Query(...)):
+    user = authenticate_mini_app_request(request)
+    await authorize_chat_access(chat_id, user["id"])
     items = await fetch_chat_events(chat_id)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     return JSONResponse({"events": items, "now": now_str})
 
 
 @app.delete("/api/events/{event_id}")
-async def api_delete_event(event_id: int):
+async def api_delete_event(event_id: int, request: Request):
+    user = authenticate_mini_app_request(request)
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("DELETE FROM events WHERE id = ?", (event_id,))
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT chat_id FROM events WHERE id = ?", (event_id,)) as cur:
+            row = await cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Event not found")
+    await authorize_chat_access(row["chat_id"], user["id"])
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM events WHERE id = ? AND chat_id = ?",
+            (event_id, row["chat_id"]),
+        )
         await db.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Event not found")
@@ -1339,7 +1454,8 @@ async def api_delete_event(event_id: int):
 
 
 @app.post("/api/events/{event_id}/refresh")
-async def api_refresh_event(event_id: int):
+async def api_refresh_event(event_id: int, request: Request):
+    user = authenticate_mini_app_request(request)
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM events WHERE id = ?", (event_id,)) as cur:
@@ -1348,6 +1464,8 @@ async def api_refresh_event(event_id: int):
         raise HTTPException(status_code=404, detail="Event not found")
 
     ev = dict(row)
+    await authorize_chat_access(ev["chat_id"], user["id"])
+    enforce_api_rate_limit(user["id"], "refresh")
     has_key = bool(
         (os.getenv("AERODATABOX_RAPIDAPI_KEY") or "").strip()
         or (globals().get("AERODATABOX_RAPIDAPI_KEY") or "").strip()
@@ -1436,7 +1554,7 @@ async def api_refresh_event(event_id: int):
                 seat = ?, boarding_door = ?, duration = ?, carrier = ?,
                 aircraft_or_vessel = ?, booking_code = ?, flight_number = ?,
                 notes = ?, agent_fields = ?
-            WHERE id = ?
+            WHERE id = ? AND chat_id = ?
             """,
             (
                 candidate_values["event_type"],
@@ -1460,6 +1578,7 @@ async def api_refresh_event(event_id: int):
                 candidate_values["notes"],
                 json.dumps(sorted(agent_set), ensure_ascii=False),
                 event_id,
+                ev["chat_id"],
             ),
         )
         await db.commit()
@@ -1469,7 +1588,33 @@ async def api_refresh_event(event_id: int):
 
 
 @app.get("/api/file/{file_id}")
-async def api_get_file(file_id: str):
+async def api_get_file(file_id: str, request: Request):
+    user = authenticate_mini_app_request(request)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT chat_id, file_id, file_ids, source_file_id, source_file_ids_json FROM events"
+        ) as cur:
+            rows = [dict(row) for row in await cur.fetchall()]
+
+    matching_chat_ids = {
+        int(row["chat_id"]) for row in rows if event_contains_file_id(row, file_id)
+    }
+    if not matching_chat_ids:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    allowed = False
+    for chat_id in matching_chat_ids:
+        try:
+            await authorize_chat_access(chat_id, user["id"])
+            allowed = True
+            break
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Access to this file is not allowed")
+
     try:
         file_info = await bot.get_file(file_id)
         if not file_info.file_path:
@@ -1931,14 +2076,24 @@ async def webapp_ui():
     <script>
         const tg = window.Telegram && window.Telegram.WebApp;
         if (tg && tg.expand) tg.expand();
+        const initData = tg && tg.initData ? tg.initData : '';
+
+        async function apiFetch(url, options = {}) {
+            const headers = new Headers(options.headers || {});
+            if (initData) headers.set('X-Telegram-Init-Data', initData);
+            return fetch(url, { ...options, headers });
+        }
 
         const params = new URLSearchParams(window.location.search);
         let chatId = params.get('chat_id');
 
         const startParam = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
-        if (!chatId && startParam) {
+        if (!chatId && typeof startParam === 'string') {
+            const exactChatId = startParam.match(/^c_(-?\d+)$/);
+            if (exactChatId) chatId = exactChatId[1];
+
             const parts = startParam.split('_');
-            if (parts.length === 3 && parts[0] === 'c') {
+            if (!chatId && parts.length === 3 && parts[0] === 'c') {
                 const num = parts[1];
                 if (parts[2] === 'm') {
                     chatId = num.startsWith('100') ? `-${num}` : `-100${num}`;
@@ -1983,25 +2138,34 @@ async def webapp_ui():
                 .replace(/"/g, '&quot;');
         }
 
-        function openImg(fileId) {
-            document.getElementById('modal-img').src = `/api/file/${encodeURIComponent(fileId)}`;
+        let modalObjectUrl = null;
+
+        async function openImg(fileId) {
+            const response = await apiFetch(`/api/file/${encodeURIComponent(fileId)}`);
+            if (!response.ok) return;
+            const blob = await response.blob();
+            if (modalObjectUrl) URL.revokeObjectURL(modalObjectUrl);
+            modalObjectUrl = URL.createObjectURL(blob);
+            document.getElementById('modal-img').src = modalObjectUrl;
             document.getElementById('modal').classList.add('open');
         }
 
         function closeModal() {
             document.getElementById('modal').classList.remove('open');
             document.getElementById('modal-img').src = '';
+            if (modalObjectUrl) URL.revokeObjectURL(modalObjectUrl);
+            modalObjectUrl = null;
         }
 
         async function deleteEvent(id) {
-            const res = await fetch(`/api/events/${id}`, { method: 'DELETE' });
+            const res = await apiFetch(`/api/events/${id}`, { method: 'DELETE' });
             if (res.ok) await load();
         }
 
         async function refreshCard(id, btnEl) {
             if (btnEl) btnEl.disabled = true;
             try {
-                const res = await fetch(`/api/events/${id}/refresh`, { method: 'POST' });
+                const res = await apiFetch(`/api/events/${id}/refresh`, { method: 'POST' });
                 if (res.ok) await load();
             } finally {
                 if (btnEl) btnEl.disabled = false;
@@ -2136,7 +2300,7 @@ async def webapp_ui():
             if (btnEl) btnEl.disabled = true;
             if (statusEl) statusEl.textContent = 'Анализирую маршрут...';
             try {
-                const res = await fetch('/api/analyze-gaps', {
+                const res = await apiFetch('/api/analyze-gaps', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ chat_id: Number(chatId) }),
@@ -2483,7 +2647,13 @@ async def webapp_ui():
                 return;
             }
 
-            const res = await fetch(`/api/events?chat_id=${encodeURIComponent(chatId)}`);
+            const res = await apiFetch(`/api/events?chat_id=${encodeURIComponent(chatId)}`);
+            if (!res.ok) {
+                upEl.innerHTML = res.status === 403
+                    ? '<div class="empty">Доступ к маршруту есть только у администратора чата.</div>'
+                    : '<div class="empty">Не удалось загрузить маршрут. Откройте приложение из Telegram.</div>';
+                return;
+            }
             const data = await res.json();
             const list = Array.isArray(data.events) ? data.events : [];
             window.__LAST_EVENTS__ = list;
