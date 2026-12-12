@@ -13,6 +13,24 @@ import app
 
 
 class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
+    def test_parsed_summary_formats_flight_details(self):
+        summary = app.format_parsed_summary(app.ParsedEvent(
+            event_type="flight",
+            title="Podgorica -> Catania",
+            start_time="2026-11-17 23:20",
+            end_time="2026-11-18 00:55",
+            location="Podgorica",
+        ))
+
+        self.assertEqual(
+            summary,
+            "✅ Распознано: Перелет ✈️\n\n"
+            "Название:    <b>Podgorica -&gt; Catania</b>\n"
+            "Начало:        <b>17.11.2026 23:20</b>\n"
+            "Окончание:  <b>18.11.2026 00:55</b>\n\n"
+            "Локация: Podgorica",
+        )
+
     async def test_gemini_parser_returns_both_directions_from_json_array(self):
         response = SimpleNamespace(text=json.dumps([
             {

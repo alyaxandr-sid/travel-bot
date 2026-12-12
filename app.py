@@ -5,6 +5,7 @@
 import asyncio
 import hashlib
 import hmac
+from html import escape
 import json
 import logging
 import mimetypes
@@ -66,6 +67,16 @@ TYPE_LABELS = {
     "transfer": "🚕",
     "activity": "🎟️",
 }
+SUMMARY_TYPE_LABELS = {
+    "hotel": "Отель 🏨",
+    "flight": "Перелет ✈️",
+    "cruise": "Круиз 🚢",
+    "train_bus": "Поезд / автобус 🚆",
+    "transfer": "Трансфер 🚕",
+    "activity": "Мероприятие 🎟️",
+}
+
+
 def _norm_emoji(s: str) -> str:
     return (s or "").replace("\ufe0f", "").strip()
 
@@ -1290,48 +1301,62 @@ def format_parsed_summary(
     action_note: str = "",
     overlap_titles: Optional[list[str]] = None,
 ) -> str:
-    type_str = TYPE_LABELS.get(parsed.event_type, f"📌 {parsed.event_type}")
-    lines = [
-        f"✅ <b>Распознано:</b> {type_str}",
-        f"<b>Название:</b> {parsed.title}",
-        f"<b>Начало:</b> {parsed.start_time}",
+    type_str = SUMMARY_TYPE_LABELS.get(parsed.event_type, f"📌 {parsed.event_type}")
+    primary_fields = [
+        ("Название:", "    ", parsed.title),
+        ("Начало:", "        ", format_summary_datetime(parsed.start_time)),
     ]
     if parsed.end_time:
-        lines.append(f"<b>Окончание:</b> {parsed.end_time}")
+        primary_fields.append(("Окончание:", "  ", format_summary_datetime(parsed.end_time)))
+    lines = [f"✅ Распознано: {type_str}", ""]
+    lines.extend(
+        f"{label}{spacing}<b>{escape(value)}</b>"
+        for label, spacing, value in primary_fields
+    )
+    details = []
     if parsed.location:
-        lines.append(f"<b>Локация:</b> {parsed.location}")
+        details.append(f"Локация: {escape(parsed.location)}")
     if parsed.origin_code or parsed.dest_location or parsed.dest_code:
         route_extra = " -> ".join(
             p for p in [parsed.origin_code, f"{parsed.dest_location} ({parsed.dest_code})".strip()] if p
         )
-        lines.append(f"<b>Направление:</b> {route_extra}")
+        details.append(f"Направление: {escape(route_extra)}")
     if parsed.terminal:
-        lines.append(f"<b>Терминал:</b> {parsed.terminal}")
+        details.append(f"Терминал: {escape(parsed.terminal)}")
     if parsed.arrival_terminal:
-        lines.append(f"<b>Терминал прилёта:</b> {parsed.arrival_terminal}")
+        details.append(f"Терминал прилёта: {escape(parsed.arrival_terminal)}")
     if parsed.gate:
-        lines.append(f"<b>Гейт:</b> {parsed.gate}")
+        details.append(f"Гейт: {escape(parsed.gate)}")
     if parsed.seat:
-        lines.append(f"<b>Место:</b> {parsed.seat}")
+        details.append(f"Место: {escape(parsed.seat)}")
     if parsed.boarding_door:
-        lines.append(f"<b>Посадка (дверь):</b> {parsed.boarding_door}")
+        details.append(f"Посадка (дверь): {escape(parsed.boarding_door)}")
     if parsed.duration:
-        lines.append(f"<b>В пути:</b> {parsed.duration}")
+        details.append(f"В пути: {escape(parsed.duration)}")
     if parsed.carrier:
-        lines.append(f"<b>Компания:</b> {parsed.carrier}")
+        details.append(f"Компания: {escape(parsed.carrier)}")
     if parsed.aircraft_or_vessel:
-        lines.append(f"<b>Борт / судно:</b> {parsed.aircraft_or_vessel}")
+        details.append(f"Борт / судно: {escape(parsed.aircraft_or_vessel)}")
     if parsed.flight_number:
-        lines.append(f"<b>Рейс:</b> {parsed.flight_number}")
+        details.append(f"Рейс: {escape(parsed.flight_number)}")
     if parsed.booking_code:
-        lines.append(f"<b>Код брони:</b> {parsed.booking_code}")
+        details.append(f"Код брони: {escape(parsed.booking_code)}")
     if parsed.notes:
-        lines.append(f"<b>Детали:</b> {parsed.notes}")
+        details.append(f"Детали: {escape(parsed.notes)}")
     if action_note:
-        lines.append(f"\nℹ️ {action_note}")
+        details.append(f"ℹ️ {escape(action_note)}")
     if overlap_titles:
-        lines.append(f"\n⚠️ <b>Пересечение по времени с:</b> {', '.join(overlap_titles)}")
+        details.append(f"⚠️ Пересечение по времени с: {escape(', '.join(overlap_titles))}")
+    if details:
+        lines.extend(["", *details])
     return "\n".join(lines)
+
+
+def format_summary_datetime(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).strftime("%d.%m.%Y %H:%M")
+    except (AttributeError, ValueError):
+        return value or ""
 
 
 async def process_triggered_message(
