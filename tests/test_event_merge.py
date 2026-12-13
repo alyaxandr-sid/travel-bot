@@ -84,6 +84,18 @@ class EventMergeTests(unittest.IsolatedAsyncioTestCase):
                             ),
                         ],
                     )
+                    await db.executemany(
+                        """
+                        INSERT INTO raw_messages (
+                            chat_id, message_id, media_group_id, text_content, file_ids_json, created_at
+                        ) VALUES (?, ?, '', '', ?, '2026-11-20T00:00:00+00:00')
+                        """,
+                        [
+                            (123, 30, '["old-screen-1"]'),
+                            (123, 20, '["old-screen-2"]'),
+                            (123, 10, '["new-screen"]'),
+                        ],
+                    )
                     await db.commit()
 
                 parsed = app.ParsedEvent(
@@ -131,8 +143,8 @@ class EventMergeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["terminal"], "Терминал A")
         self.assertEqual(event["notes"], "Новое примечание")
         self.assertEqual(
-            set(app.parse_file_ids(event["source_file_ids_json"], event["source_file_id"])),
-            {"old-screen-1", "old-screen-2", "new-screen"},
+            app.parse_file_ids(event["source_file_ids_json"], event["source_file_id"]),
+            ["new-screen", "old-screen-2", "old-screen-1"],
         )
 
     async def test_duplicate_parse_keeps_existing_fields_when_new_values_are_empty(self):

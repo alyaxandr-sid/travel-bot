@@ -37,6 +37,7 @@ class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
                 "event_type": "flight",
                 "title": "Podgorica -> Barcelona",
                 "start_time": "2026-07-01 10:00",
+                "notes": "Late check-in after 22:00",
             },
             {
                 "event_type": "flight",
@@ -49,15 +50,22 @@ class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
             "generate_content",
             new=AsyncMock(return_value=response),
         ) as generate_content:
-            events = await app.parse_events_with_gemini(images_bytes=[(b"ticket", "image/jpeg")])
+            events = await app.parse_events_with_gemini(
+                text="Please note: late check-in after 22:00",
+                images_bytes=[(b"ticket", "image/jpeg")],
+            )
 
-        prompt = generate_content.await_args.kwargs["contents"][0]
+        contents = generate_content.await_args.kwargs["contents"]
+        prompt = contents[0]
         self.assertIn("Верни JSON-массив", prompt)
         self.assertIn("билет туда и обратно", prompt)
+        self.assertIn("Каждый важный факт из текста должен попасть", prompt)
+        self.assertIn("Please note: late check-in after 22:00", contents[1])
         self.assertEqual([event.title for event in events], [
             "Podgorica -> Barcelona",
             "Barcelona -> Podgorica",
         ])
+        self.assertEqual(events[0].notes, "Late check-in after 22:00")
 
     async def test_one_message_creates_outbound_and_return_events(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -71,6 +79,7 @@ class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
                     location="Podgorica",
                     dest_location="Barcelona",
                     flight_number="AB123",
+                    notes="Late check-in after 22:00",
                 ),
                 app.ParsedEvent(
                     event_type="flight",
@@ -107,7 +116,7 @@ class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
                 async with app.aiosqlite.connect(db_path) as db:
                     db.row_factory = app.aiosqlite.Row
                     async with db.execute(
-                        "SELECT title, start_time, flight_number FROM events WHERE chat_id = ? ORDER BY start_time",
+                        "SELECT title, start_time, flight_number, notes FROM events WHERE chat_id = ? ORDER BY start_time",
                         (123,),
                     ) as cursor:
                         events = [dict(row) for row in await cursor.fetchall()]
@@ -118,6 +127,16 @@ class RoundTripEventTests(unittest.IsolatedAsyncioTestCase):
             ["Podgorica -> Barcelona", "Barcelona -> Podgorica"],
         )
         self.assertEqual([event["flight_number"] for event in events], ["AB123", "AB124"])
+        self.assertEqual(events[0]["notes"], "Late check-in after 22:00")
+        self.assertEqual(events[1]["notes"], "")
+
+    async def test_event_notes_render_at_bottom_for_all_card_types(self):
+        html = (await app.webapp_ui()).body.decode()
+
+        self.assertIn("const notes = String(ev.notes || '').trim();", html)
+        self.assertIn('<span class="card-kv-label">Заметки:</span>', html)
+        self.assertIn("${bodyHtml}\n                    ${notesHtml}", html)
+        self.assertNotIn("!['flight', 'hotel', 'activity'].includes(ev.event_type)", html)
 
 
 if __name__ == "__main__":

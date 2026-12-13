@@ -135,6 +135,8 @@ class EventEditRequest(BaseModel):
     flight_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=4000)
     reason: str | None = Field(default=None, max_length=4000)
+    display_file_ids: list[str] | None = Field(default=None, max_length=50)
+    merge_event_id: int | None = Field(default=None, gt=0)
 
 
 bot = Bot(token=BOT_TOKEN)
@@ -279,6 +281,9 @@ async def init_db() -> None:
                 file_ids TEXT NOT NULL DEFAULT '[]',
                 source_file_id TEXT NOT NULL DEFAULT '',
                 source_file_ids_json TEXT NOT NULL DEFAULT '[]',
+                display_file_ids_json TEXT DEFAULT NULL,
+                source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+                source_chat_username TEXT NOT NULL DEFAULT '',
                 is_missing INTEGER NOT NULL DEFAULT 0,
                 reason TEXT NOT NULL DEFAULT '',
                 agent_fields TEXT NOT NULL DEFAULT '[]',
@@ -330,6 +335,9 @@ async def init_db() -> None:
             "file_ids": "TEXT NOT NULL DEFAULT '[]'",
             "source_file_id": "TEXT NOT NULL DEFAULT ''",
             "source_file_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+            "display_file_ids_json": "TEXT DEFAULT NULL",
+            "source_message_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+            "source_chat_username": "TEXT NOT NULL DEFAULT ''",
             "is_missing": "INTEGER NOT NULL DEFAULT 0",
             "reason": "TEXT NOT NULL DEFAULT ''",
             "agent_fields": "TEXT NOT NULL DEFAULT '[]'",
@@ -409,6 +417,7 @@ async def restore_database_from_file(snapshot_path: str | Path) -> None:
     async with aiosqlite.connect(str(snapshot_path)) as source:
         async with aiosqlite.connect(DB_PATH) as destination:
             await source.backup(destination)
+    await init_db()
 
 
 # ==============================================================================
@@ -497,6 +506,58 @@ def parse_file_ids(raw_file_ids: Optional[str], legacy_file_id: Optional[str]) -
     return result
 
 
+def parse_message_ids(raw_message_ids: Any) -> list[int]:
+    if isinstance(raw_message_ids, str):
+        try:
+            raw_message_ids = json.loads(raw_message_ids)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(raw_message_ids, list):
+        return []
+
+    result: list[int] = []
+    for value in raw_message_ids:
+        if isinstance(value, bool):
+            continue
+        try:
+            message_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if message_id > 0 and message_id not in result:
+            result.append(message_id)
+    return result
+
+
+def build_telegram_message_url(
+    chat_id: int,
+    message_id: int,
+    chat_username: str = "",
+) -> Optional[str]:
+    if message_id <= 0:
+        return None
+
+    username = str(chat_username or "").strip().lstrip("@")
+    if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+        return f"https://t.me/{username}/{message_id}"
+
+    match = re.fullmatch(r"-100(\d+)", str(chat_id))
+    if match:
+        return f"https://t.me/c/{match.group(1)}/{message_id}"
+    return None
+
+
+def merge_source_message_ids(events: list[dict[str, Any]], new_message_ids: list[int]) -> list[int]:
+    merged: list[int] = []
+    for event in events:
+        for message_id in parse_message_ids(event.get("source_message_ids_json")):
+            if message_id not in merged:
+                merged.append(message_id)
+    for message_id in parse_message_ids(new_message_ids):
+        if message_id not in merged:
+            merged.append(message_id)
+    return merged
+
+
 async def _load_flight_meta_from_cache(
     db: aiosqlite.Connection,
     ev: dict[str, Any],
@@ -529,6 +590,25 @@ def row_to_dict(row: aiosqlite.Row, flight_meta: Optional[dict[str, Any]] = None
     d["file_ids"] = parse_file_ids(d.get("file_ids"), d.get("file_id"))
     if d["file_ids"] and not d.get("file_id"):
         d["file_id"] = d["file_ids"][0]
+    available_file_ids = list(d["file_ids"])
+    for file_id in parse_file_ids(d.get("source_file_ids_json"), d.get("source_file_id")):
+        if file_id not in available_file_ids:
+            available_file_ids.append(file_id)
+    d["available_file_ids"] = available_file_ids
+    stored_display_ids = d.get("display_file_ids_json")
+    d["display_file_ids"] = (
+        available_file_ids
+        if stored_display_ids is None
+        else [file_id for file_id in parse_file_ids(stored_display_ids, None) if file_id in available_file_ids]
+    )
+    d["source_message_ids"] = parse_message_ids(d.get("source_message_ids_json"))
+    d["source_message_links"] = [
+        {"message_id": message_id, "url": url}
+        for message_id in d["source_message_ids"]
+        if (url := build_telegram_message_url(
+            int(d.get("chat_id") or 0), message_id, d.get("source_chat_username") or ""
+        ))
+    ]
     d["maps_url"] = build_maps_url(d)
     d["flight_meta"] = flight_meta or {}
     try:
@@ -539,6 +619,52 @@ def row_to_dict(row: aiosqlite.Row, flight_meta: Optional[dict[str, Any]] = None
     return d
 
 
+async def backfill_source_message_ids(
+    db: aiosqlite.Connection,
+    chat_id: int,
+    events: list[dict[str, Any]],
+) -> None:
+    events_without_sources = [
+        event for event in events if not parse_message_ids(event.get("source_message_ids_json"))
+    ]
+    if not events_without_sources:
+        return
+
+    async with db.execute(
+        "SELECT message_id, file_ids_json FROM raw_messages WHERE chat_id = ? ORDER BY message_id",
+        (chat_id,),
+    ) as cursor:
+        raw_messages = [dict(row) for row in await cursor.fetchall()]
+
+    changed = False
+    for event in events_without_sources:
+        event_file_ids = set(parse_file_ids(
+            event.get("source_file_ids_json"), event.get("source_file_id")
+        ))
+        event_file_ids.update(parse_file_ids(event.get("file_ids"), event.get("file_id")))
+        if not event_file_ids:
+            continue
+        message_ids: list[int] = []
+        for raw_message in raw_messages:
+            message_file_ids = set(parse_file_ids(raw_message.get("file_ids_json"), ""))
+            if event_file_ids.intersection(message_file_ids):
+                message_id = int(raw_message["message_id"])
+                if message_id not in message_ids:
+                    message_ids.append(message_id)
+        if not message_ids:
+            continue
+        source_message_ids_json = json.dumps(message_ids, ensure_ascii=False)
+        event["source_message_ids_json"] = source_message_ids_json
+        await db.execute(
+            "UPDATE events SET source_message_ids_json = ? WHERE id = ? AND chat_id = ?",
+            (source_message_ids_json, event["id"], chat_id),
+        )
+        changed = True
+
+    if changed:
+        await db.commit()
+
+
 async def fetch_chat_events(chat_id: int) -> list[dict[str, Any]]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -547,11 +673,12 @@ async def fetch_chat_events(chat_id: int) -> list[dict[str, Any]]:
             (chat_id,),
         )
         rows = await cur.fetchall()
+        event_dicts = [dict(row) for row in rows]
+        await backfill_source_message_ids(db, chat_id, event_dicts)
         events: list[dict[str, Any]] = []
-        for r in rows:
-            ev_dict = dict(r)
+        for ev_dict in event_dicts:
             meta = await _load_flight_meta_from_cache(db, ev_dict)
-            events.append(row_to_dict(r, flight_meta=meta))
+            events.append(row_to_dict(ev_dict, flight_meta=meta))
     real_events = [e for e in events if not e.get("is_missing")]
     for ev in events:
         if ev.get("is_missing"):
@@ -723,6 +850,117 @@ def merge_source_file_ids(events: list[dict[str, Any]], new_file_ids: list[str])
     return merged
 
 
+async def order_file_ids_by_chat_message(
+    db: aiosqlite.Connection,
+    chat_id: int,
+    file_ids: list[str],
+) -> list[str]:
+    ordered_ids = list(dict.fromkeys(file_id for file_id in file_ids if file_id))
+    if len(ordered_ids) < 2:
+        return ordered_ids
+
+    message_order: dict[str, tuple[int, int]] = {}
+    async with db.execute(
+        "SELECT message_id, file_ids_json FROM raw_messages WHERE chat_id = ? ORDER BY message_id",
+        (chat_id,),
+    ) as cursor:
+        for row in await cursor.fetchall():
+            message_id = int(row["message_id"])
+            for index, file_id in enumerate(parse_file_ids(row["file_ids_json"], "")):
+                message_order.setdefault(file_id, (message_id, index))
+
+    return [
+        file_id
+        for _, file_id in sorted(
+            enumerate(ordered_ids),
+            key=lambda item: (
+                0 if item[1] in message_order else 1,
+                message_order.get(item[1], (0, item[0])),
+                item[0],
+            ),
+        )
+    ]
+
+
+def merge_manual_event_records(
+    current: dict[str, Any], source: dict[str, Any]
+) -> dict[str, Any]:
+    merged = dict(current)
+    current_wins_fields = (
+        "title", "start_time", "end_time", "location", "origin_code",
+        "dest_location", "dest_code",
+    )
+    combined_text_fields = (
+        "terminal", "arrival_terminal", "gate", "seat", "boarding_door",
+        "duration", "carrier", "aircraft_or_vessel", "booking_code",
+        "flight_number", "notes", "reason", "raw_text",
+    )
+
+    for field in current_wins_fields:
+        if not str(merged.get(field) or "").strip():
+            merged[field] = source.get(field) or ""
+
+    for field in combined_text_fields:
+        values: list[str] = []
+        seen: set[str] = set()
+        for event in (current, source):
+            for value in str(event.get(field) or "").split(" | "):
+                value = value.strip()
+                key = normalize_key(value)
+                if value and key not in seen:
+                    values.append(value)
+                    seen.add(key)
+        merged[field] = " | ".join(values)
+
+    merged_file_ids = merge_source_file_ids([current, source], [])
+    merged["file_id"] = merged_file_ids[0] if merged_file_ids else ""
+    merged["file_ids"] = json.dumps(merged_file_ids, ensure_ascii=False)
+    merged["source_file_id"] = merged["file_id"]
+    merged["source_file_ids_json"] = merged["file_ids"]
+
+    display_file_ids: list[str] = []
+    for event in (current, source):
+        available_ids = parse_file_ids(event.get("file_ids"), event.get("file_id"))
+        for file_id in parse_file_ids(event.get("source_file_ids_json"), event.get("source_file_id")):
+            if file_id not in available_ids:
+                available_ids.append(file_id)
+        stored_display_ids = event.get("display_file_ids_json")
+        visible_ids = (
+            available_ids
+            if stored_display_ids is None
+            else [
+                file_id
+                for file_id in parse_file_ids(stored_display_ids, None)
+                if file_id in available_ids
+            ]
+        )
+        for file_id in visible_ids:
+            if file_id not in display_file_ids:
+                display_file_ids.append(file_id)
+    merged["display_file_ids_json"] = json.dumps(display_file_ids, ensure_ascii=False)
+
+    source_message_ids = merge_source_message_ids(
+        [current, source],
+        parse_message_ids(current.get("source_message_ids_json"))
+        + parse_message_ids(source.get("source_message_ids_json")),
+    )
+    merged["source_message_ids_json"] = json.dumps(source_message_ids, ensure_ascii=False)
+    merged["source_chat_username"] = (
+        current.get("source_chat_username") or source.get("source_chat_username") or ""
+    )
+
+    agent_fields: set[str] = set()
+    for event in (current, source):
+        try:
+            loaded_fields = json.loads(event.get("agent_fields") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(loaded_fields, list):
+            agent_fields.update(str(value) for value in loaded_fields if value)
+    merged["agent_fields"] = json.dumps(sorted(agent_fields), ensure_ascii=False)
+    return merged
+
+
 def intervals_overlap(
     a_start: Optional[datetime],
     a_end: Optional[datetime],
@@ -851,12 +1089,14 @@ async def _parse_events_with_gemini(
   "aircraft_or_vessel": "модель самолёта / судна / поезда / автобуса",
   "booking_code": "код бронирования / PNR / номер заказа",
   "flight_number": "номер рейса / поезда / автобуса",
-  "notes": "важные детали: чекин/чекаут, багаж, нюансы"
+  "notes": "вся полезная информация из текста сообщения, которая не попала в остальные поля; например пожелания, пояснения и дополнительные нюансы"
 }}
 
 Правила:
 - Всегда старайся заполнить location.
 - Для дат используй формат YYYY-MM-DD HH:MM. Если год не указан, используй текущий год (или ближайшую будущую дату).
+- Внимательно обработай текст сообщения, даже если приложено изображение. Каждый важный факт из текста должен попасть либо в подходящее структурированное поле, либо в notes.
+- В notes оставляй только полезные сведения, которые не отражены в других полях; не теряй их и не дублируй уже заполненные поля. Если остатка нет, верни пустую строку.
 - {multiple_event_rules}
 - Не добавляй пояснений вне JSON.
 """.format(
@@ -1365,6 +1605,8 @@ async def process_triggered_message(
     text_content: str,
     file_ids: list[str],
     chat_type: str = "supergroup",
+    source_message_ids: Optional[list[int]] = None,
+    source_chat_username: str = "",
 ) -> None:
     images_bytes = await download_telegram_attachments(file_ids)
 
@@ -1387,6 +1629,9 @@ async def process_triggered_message(
 
     source_file_id = file_ids[0] if file_ids else ""
     source_file_ids_json = json.dumps(file_ids, ensure_ascii=False)
+    source_message_ids = parse_message_ids(source_message_ids or [reply_to_message_id])
+    source_message_ids_json = json.dumps(source_message_ids, ensure_ascii=False)
+    source_chat_username = str(source_chat_username or "").strip().lstrip("@")
     summaries: list[str] = []
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1408,10 +1653,18 @@ async def process_triggered_message(
                 event_id = merged["id"]
                 merged = merge_event_fields(merged, parsed, "", text_content)
                 merged_file_ids = merge_source_file_ids(matches, file_ids)
+                merged_file_ids = await order_file_ids_by_chat_message(db, chat_id, merged_file_ids)
                 merged["file_id"] = merged_file_ids[0] if merged_file_ids else ""
                 merged["file_ids"] = json.dumps(merged_file_ids, ensure_ascii=False)
                 merged["source_file_id"] = merged["file_id"]
                 merged["source_file_ids_json"] = merged["file_ids"]
+                merged_source_message_ids = merge_source_message_ids(matches, source_message_ids)
+                merged["source_message_ids_json"] = json.dumps(
+                    merged_source_message_ids, ensure_ascii=False
+                )
+                merged["source_chat_username"] = (
+                    source_chat_username or merged.get("source_chat_username") or ""
+                )
                 await db.execute(
                     """
                     UPDATE events SET
@@ -1421,7 +1674,8 @@ async def process_triggered_message(
                         seat = ?, boarding_door = ?, duration = ?, carrier = ?,
                         aircraft_or_vessel = ?, booking_code = ?, flight_number = ?,
                         notes = ?, raw_text = ?, file_id = ?, file_ids = ?,
-                        source_file_id = ?, source_file_ids_json = ?, agent_fields = ?
+                        source_file_id = ?, source_file_ids_json = ?,
+                        source_message_ids_json = ?, source_chat_username = ?, agent_fields = ?
                     WHERE id = ?
                     """,
                     (
@@ -1449,6 +1703,8 @@ async def process_triggered_message(
                         merged["file_ids"],
                         merged["source_file_id"],
                         merged["source_file_ids_json"],
+                        merged["source_message_ids_json"],
+                        merged["source_chat_username"],
                         merged["agent_fields"],
                         event_id,
                     ),
@@ -1471,8 +1727,9 @@ async def process_triggered_message(
                         terminal, arrival_terminal, gate,
                         seat, boarding_door, duration, carrier,
                         aircraft_or_vessel, booking_code, flight_number,
-                        notes, source_file_id, source_file_ids_json, is_missing
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        notes, source_file_id, source_file_ids_json,
+                        source_message_ids_json, source_chat_username, is_missing
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         chat_id,
@@ -1497,6 +1754,8 @@ async def process_triggered_message(
                         (parsed.notes or "").strip(),
                         source_file_id,
                         source_file_ids_json,
+                        source_message_ids_json,
+                        source_chat_username,
                     ),
                 )
                 event_id = ins.lastrowid
@@ -1507,6 +1766,8 @@ async def process_triggered_message(
                     "is_missing": 0,
                     "source_file_id": source_file_id,
                     "source_file_ids_json": source_file_ids_json,
+                    "source_message_ids_json": source_message_ids_json,
+                    "source_chat_username": source_chat_username,
                     "file_id": "",
                     "file_ids": "[]",
                 })
@@ -1647,6 +1908,8 @@ async def on_message_reaction(event: types.MessageReactionUpdated):
         text_content="\n".join(texts),
         file_ids=all_file_ids,
         chat_type=getattr(event.chat, "type", "supergroup") or "supergroup",
+        source_message_ids=[int(row["message_id"]) for row in rows],
+        source_chat_username=getattr(event.chat, "username", "") or "",
     )
 
 
@@ -1916,8 +2179,21 @@ async def api_update_event(event_id: int, payload: EventEditRequest, request: Re
     event = dict(row)
     await authorize_chat_access(event["chat_id"], user["id"])
     updates = payload.model_dump(exclude_unset=True, exclude_none=True)
-    if not updates:
-        raise HTTPException(status_code=400, detail="No event fields provided")
+    merge_event_id = updates.pop("merge_event_id", None)
+    display_file_ids = updates.pop("display_file_ids", None)
+    if display_file_ids is not None:
+        available_file_ids = parse_file_ids(event.get("file_ids"), event.get("file_id"))
+        for file_id in parse_file_ids(event.get("source_file_ids_json"), event.get("source_file_id")):
+            if file_id not in available_file_ids:
+                available_file_ids.append(file_id)
+        if len(set(display_file_ids)) != len(display_file_ids) or any(
+            file_id not in available_file_ids for file_id in display_file_ids
+        ):
+            raise HTTPException(status_code=422, detail="Invalid attachment selection")
+        updates["display_file_ids_json"] = json.dumps(
+            [file_id for file_id in available_file_ids if file_id in display_file_ids],
+            ensure_ascii=False,
+        )
     if event.get("is_missing") and "event_type" in updates:
         raise HTTPException(status_code=422, detail="Missing event type cannot be changed")
 
@@ -1948,15 +2224,82 @@ async def api_update_event(event_id: int, payload: EventEditRequest, request: Re
     if updated_agent_fields != agent_fields:
         updates["agent_fields"] = json.dumps(updated_agent_fields, ensure_ascii=False)
 
-    set_clause = ", ".join(f"{field} = ?" for field in updates)
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            f"UPDATE events SET {set_clause} WHERE id = ? AND chat_id = ?",
-            (*updates.values(), event_id, event["chat_id"]),
+    if not updates and merge_event_id is None:
+        raise HTTPException(status_code=400, detail="No event fields provided")
+
+    if merge_event_id is not None:
+        merge_columns = (
+            "event_type", "title", "start_time", "end_time", "location",
+            "origin_code", "dest_location", "dest_code", "terminal",
+            "arrival_terminal", "gate", "seat", "boarding_door", "duration",
+            "carrier", "aircraft_or_vessel", "booking_code", "flight_number",
+            "notes", "raw_text", "file_id", "file_ids", "source_file_id",
+            "source_file_ids_json", "display_file_ids_json", "source_message_ids_json",
+            "source_chat_username", "is_missing", "reason", "agent_fields",
         )
-        await db.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Event not found")
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                "SELECT * FROM events WHERE id = ? AND chat_id = ?",
+                (event_id, event["chat_id"]),
+            ) as cur:
+                current_row = await cur.fetchone()
+            async with db.execute(
+                "SELECT * FROM events WHERE id = ? AND chat_id = ? AND id != ?",
+                (merge_event_id, event["chat_id"], event_id),
+            ) as cur:
+                source_row = await cur.fetchone()
+            if not current_row or not source_row:
+                raise HTTPException(status_code=404, detail="Event not found in this chat")
+
+            current = dict(current_row)
+            source = dict(source_row)
+            if (
+                current.get("event_type") != source.get("event_type")
+                or bool(current.get("is_missing")) != bool(source.get("is_missing"))
+                or ("event_type" in updates and updates["event_type"] != source.get("event_type"))
+            ):
+                raise HTTPException(status_code=422, detail="Only events of the same type can be merged")
+
+            merged = merge_manual_event_records({**current, **updates}, source)
+            merged_file_ids = await order_file_ids_by_chat_message(
+                db,
+                int(current["chat_id"]),
+                parse_file_ids(merged.get("source_file_ids_json"), merged.get("source_file_id")),
+            )
+            merged["file_id"] = merged_file_ids[0] if merged_file_ids else ""
+            merged["file_ids"] = json.dumps(merged_file_ids, ensure_ascii=False)
+            merged["source_file_id"] = merged["file_id"]
+            merged["source_file_ids_json"] = merged["file_ids"]
+            visible_file_ids = set(parse_file_ids(merged.get("display_file_ids_json"), None))
+            merged["display_file_ids_json"] = json.dumps(
+                [file_id for file_id in merged_file_ids if file_id in visible_file_ids],
+                ensure_ascii=False,
+            )
+            await db.execute(
+                "UPDATE events SET "
+                + ", ".join(f"{column} = ?" for column in merge_columns)
+                + " WHERE id = ? AND chat_id = ?",
+                tuple(merged.get(column) for column in merge_columns) + (event_id, event["chat_id"]),
+            )
+            deleted = await db.execute(
+                "DELETE FROM events WHERE id = ? AND chat_id = ?",
+                (merge_event_id, event["chat_id"]),
+            )
+            if deleted.rowcount != 1:
+                raise HTTPException(status_code=404, detail="Merge source event not found")
+            await db.commit()
+    else:
+        set_clause = ", ".join(f"{field} = ?" for field in updates)
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                f"UPDATE events SET {set_clause} WHERE id = ? AND chat_id = ?",
+                (*updates.values(), event_id, event["chat_id"]),
+            )
+            await db.commit()
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Event not found")
     return {"ok": True}
 
 
@@ -2474,6 +2817,40 @@ async def webapp_ui():
         .edit-field-wide {
             grid-column: 1 / -1;
         }
+        .edit-attachments {
+            grid-column: 1 / -1;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 10px;
+        }
+        .edit-merge-section {
+            grid-column: 1 / -1;
+        }
+        .edit-merge-help {
+            margin: 0;
+            color: var(--muted);
+            font-size: 11px;
+        }
+        .edit-attachments-title {
+            display: block;
+            margin-bottom: 4px;
+            color: var(--text);
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .edit-attachments-help {
+            margin: 0 0 8px;
+            color: var(--muted);
+            font-size: 11px;
+        }
+        .edit-attachment-option {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 6px;
+            color: var(--text);
+            font-size: 13px;
+        }
         .edit-input {
             width: 100%;
             min-height: 38px;
@@ -2645,6 +3022,10 @@ async def webapp_ui():
             font-size: 12px;
             opacity: 0.82;
             margin-top: 4px;
+        }
+        .card-notes {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
         }
         details.past-box {
             margin-bottom: 14px;
@@ -2883,6 +3264,25 @@ async def webapp_ui():
             return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
         }
 
+        function eventAttachmentIds(event) {
+            if (Array.isArray(event.available_file_ids)) return event.available_file_ids;
+            const ids = [];
+            for (const raw of [event.file_ids, event.source_file_ids, event.source_file_ids_json]) {
+                if (Array.isArray(raw)) {
+                    ids.push(...raw);
+                } else if (typeof raw === 'string') {
+                    try {
+                        const parsed = JSON.parse(raw);
+                        if (Array.isArray(parsed)) ids.push(...parsed);
+                    } catch (_) {}
+                }
+            }
+            for (const single of [event.file_id, event.source_file_id]) {
+                if (single) ids.push(single);
+            }
+            return [...new Set(ids.map(value => String(value || '').trim()).filter(Boolean))];
+        }
+
         function setActionStatus(message, state = '') {
             const statusEl = document.getElementById('action-status');
             if (!statusEl) return;
@@ -3062,7 +3462,7 @@ async def webapp_ui():
                 ? 'Редактирование карточки пробела'
                 : 'Редактирование карточки';
             const fields = EDIT_FIELDS.filter(field => !field.missingOnly || event.is_missing);
-            document.getElementById('edit-fields').innerHTML = fields.map(field => {
+            const fieldsHtml = fields.map(field => {
                 const rawValue = field.key === 'reason'
                     ? (event.reason || event.notes || '')
                     : (event[field.key] || '');
@@ -3081,16 +3481,65 @@ async def webapp_ui():
                 }
                 return `<label class="edit-field${field.wide ? ' edit-field-wide' : ''}">${field.label}${control}</label>`;
             }).join('');
+            const attachmentIds = eventAttachmentIds(event);
+            const displayFileIds = new Set(Array.isArray(event.display_file_ids)
+                ? event.display_file_ids
+                : attachmentIds);
+            const attachmentsHtml = attachmentIds.length
+                ? `<div class="edit-attachments">
+                    <span class="edit-attachments-title">Скрины на карточке</span>
+                    <p class="edit-attachments-help">Снимите отметки у лишних скринов. Оригиналы останутся доступны для повторного распознавания.</p>
+                    ${attachmentIds.map((fileId, idx) => `<label class="edit-attachment-option">
+                        <input type="checkbox" data-display-file-id="${esc(fileId)}"${displayFileIds.has(fileId) ? ' checked' : ''} />
+                        Скрин ${idx + 1}
+                    </label>`).join('')}
+                </div>`
+                : '';
+            const mergeCandidates = (window.__LAST_EVENTS__ || []).filter(candidate =>
+                Number(candidate.id) !== Number(event.id)
+                && candidate.event_type === event.event_type
+                && Boolean(candidate.is_missing) === Boolean(event.is_missing)
+            );
+            const mergeOptions = mergeCandidates.map(candidate => {
+                const title = candidate.title || 'Без названия';
+                const startTime = candidate.start_time || 'без даты';
+                return `<option value="${Number(candidate.id)}">${esc(title)} — ${esc(startTime)}</option>`;
+            }).join('');
+            const mergeHtml = `<div class="edit-field edit-merge-section">
+                Карточка для объединения
+                <select id="edit-merge-target" class="edit-input" onchange="updateEditSaveButton()">
+                    <option value="">Не объединять</option>${mergeOptions}
+                </select>
+                <p class="edit-merge-help">Карточка, выбранная здесь, будет удалена после успешного объединения. Название, даты и места сохраняются из текущей карточки; остальные сведения и источники добавляются.</p>
+            </div>`;
+            document.getElementById('edit-fields').innerHTML = fieldsHtml + attachmentsHtml + mergeHtml;
             document.getElementById('edit-error').textContent = '';
+            updateEditSaveButton();
             document.getElementById('edit-modal').classList.add('open');
             const firstField = document.querySelector('#edit-fields [data-edit-field]');
             if (firstField) firstField.focus();
+        }
+
+        function updateEditSaveButton() {
+            const mergeTarget = document.getElementById('edit-merge-target');
+            const saveButton = document.getElementById('edit-save-btn');
+            if (saveButton) saveButton.textContent = mergeTarget && mergeTarget.value
+                ? 'Сохранить и объединить'
+                : 'Сохранить';
+        }
+
+        function confirmEventMerge(message) {
+            if (tg && typeof tg.showConfirm === 'function') {
+                return new Promise(resolve => tg.showConfirm(message, resolve));
+            }
+            return Promise.resolve(window.confirm(message));
         }
 
         function closeEditEvent() {
             document.getElementById('edit-modal').classList.remove('open');
             currentEditEventId = null;
             currentEditEvent = null;
+            document.getElementById('edit-save-btn').textContent = 'Сохранить';
         }
 
         async function saveEventEdit(event) {
@@ -3113,10 +3562,36 @@ async def webapp_ui():
                     : field.value;
                 if (field.value !== originalValue) payload[key] = value;
             });
+            const mergeTarget = document.getElementById('edit-merge-target');
+            if (mergeTarget && mergeTarget.value) {
+                payload.merge_event_id = Number(mergeTarget.value);
+            }
+            const attachmentControls = [...document.querySelectorAll('#edit-fields [data-display-file-id]')];
+            if (attachmentControls.length) {
+                const selectedFileIds = attachmentControls
+                    .filter(control => control.checked)
+                    .map(control => control.dataset.displayFileId);
+                const originalFileIds = Array.isArray(currentEditEvent.display_file_ids)
+                    ? currentEditEvent.display_file_ids
+                    : eventAttachmentIds(currentEditEvent);
+                if (JSON.stringify(selectedFileIds) !== JSON.stringify(originalFileIds)) {
+                    payload.display_file_ids = selectedFileIds;
+                }
+            }
             if (!Object.keys(payload).length) {
                 closeEditEvent();
                 setActionStatus('Изменений нет.', 'success');
                 return;
+            }
+            if (payload.merge_event_id) {
+                const sourceEvent = (window.__LAST_EVENTS__ || []).find(
+                    item => Number(item.id) === payload.merge_event_id
+                );
+                const sourceTitle = sourceEvent && sourceEvent.title ? sourceEvent.title : 'выбранная карточка';
+                const confirmed = await confirmEventMerge(
+                    `Объединить текущую карточку с «${sourceTitle}»? Выбранная карточка будет удалена.`
+                );
+                if (!confirmed) return;
             }
             saveBtn.disabled = true;
             errorEl.textContent = '';
@@ -3130,14 +3605,22 @@ async def webapp_ui():
                 if (!response.ok) {
                     errorEl.textContent = response.status === 403
                         ? 'Нет прав на изменение этой карточки.'
-                        : 'Не удалось сохранить. Проверьте поля и попробуйте ещё раз.';
+                        : payload.merge_event_id && response.status === 404
+                            ? 'Выбранная карточка больше недоступна. Обновите маршрут и попробуйте снова.'
+                            : payload.merge_event_id && response.status === 422
+                                ? 'Можно объединить только карточки одного типа.'
+                                : 'Не удалось сохранить. Проверьте поля и попробуйте ещё раз.';
                     setActionStatus('Изменения не сохранены.', 'error');
                     return;
                 }
                 closeEditEvent();
                 const loaded = await load();
                 setActionStatus(
-                    loaded ? 'Изменения сохранены.' : 'Изменения сохранены, но маршрут не удалось обновить.',
+                    loaded
+                        ? (payload.merge_event_id ? 'Карточки объединены.' : 'Изменения сохранены.')
+                        : (payload.merge_event_id
+                            ? 'Карточки объединены, но маршрут не удалось обновить.'
+                            : 'Изменения сохранены, но маршрут не удалось обновить.'),
                     loaded ? 'success' : 'error'
                 );
             } catch (_) {
@@ -3389,9 +3872,21 @@ async def webapp_ui():
             }
         }
 
+        function openTelegramMessage(url) {
+            if (window.Telegram?.WebApp?.openTelegramLink) {
+                window.Telegram.WebApp.openTelegramLink(url);
+                return;
+            }
+            window.open(url, '_blank', 'noopener,noreferrer');
+        }
+
         function renderCard(ev, isCurrent) {
+            const notes = String(ev.notes || '').trim();
+            const notesHtml = notes
+                ? `<div class="sub card-notes"><span class="card-kv-label">Заметки:</span> ${esc(notes)}</div>`
+                : '';
             if (ev.is_missing) {
-                const reasonText = ev.reason || ev.notes || '';
+                const reasonText = ev.reason || '';
                 const editBtn = ev.id
                     ? `<button class="btn btn-ghost" title="Редактировать карточку пробела" aria-label="Редактировать карточку пробела" onclick="openEditEvent(${ev.id})">✏️</button>`
                     : '';
@@ -3405,6 +3900,7 @@ async def webapp_ui():
                     <div class="card gap-white" data-event-id="${ev.id || ''}">
                         <div class="main-title">${esc(ev.title)}</div>
                         ${reasonText ? `<div class="sub">${esc(reasonText)}</div>` : ''}
+                        ${notesHtml}
                         ${actionsHtml}
                     </div>
                 `;
@@ -3445,7 +3941,6 @@ async def webapp_ui():
                 const midLabel = nightsLabel || (ev.duration ? esc(ev.duration) : 'проживание');
                 const locHtml = fieldVal('location', ev.location, 'адрес / город');
                 const bookingHtml = fieldVal('booking_code', ev.booking_code, 'бронь');
-                const notesInline = ev.notes ? esc(ev.notes) : gapTag('заметки');
 
                 bodyHtml = `
                     <div class="main-title">🏨 ${esc(ev.title)}</div>
@@ -3468,8 +3963,6 @@ async def webapp_ui():
                     </div>
                     <div class="card-kv-row">
                         <span><span class="card-kv-label">Бронь:</span> ${bookingHtml}</span>
-                        <span>·</span>
-                        <span>${notesInline}</span>
                     </div>
                 `;
             } else if (ev.event_type === 'flight') {
@@ -3625,7 +4118,6 @@ async def webapp_ui():
                     ['aircraft_or_vessel', 'Транспорт', ev.aircraft_or_vessel],
                     ['booking_code', 'Бронь', ev.booking_code],
                     ['flight_number', 'Номер рейса / заказа', ev.flight_number],
-                    ['notes', 'Заметки', ev.notes],
                 ];
                 const detailsHtml = transferFields.map(([fieldName, label, value]) => {
                     const clean = String(value || '').trim();
@@ -3643,7 +4135,6 @@ async def webapp_ui():
                 const durPart = ev.duration ? ` (${esc(ev.duration)})` : '';
                 const locHtml = fieldVal('location', ev.location, 'локация');
                 const bookingHtml = fieldVal('booking_code', ev.booking_code, 'бронь');
-                const notesInline = ev.notes ? esc(ev.notes) : gapTag('детали');
 
                 bodyHtml = `
                     <div class="main-title">🎟️ ${esc(ev.title)}</div>
@@ -3651,47 +4142,57 @@ async def webapp_ui():
                     <div class="line">${locHtml}</div>
                     <div class="card-kv-row">
                         <span><span class="card-kv-label">Билет / бронь:</span> ${bookingHtml}</span>
-                        <span>·</span>
-                        <span>${notesInline}</span>
                     </div>
                 `;
             }
 
-            const notesHtml = (ev.notes && !['flight', 'hotel', 'activity'].includes(ev.event_type))
-                ? `<div class="sub">${esc(ev.notes)}</div>`
-                : '';
             const overlapHtml = hasOverlap
                 ? `<div class="sub" style="color:#facc15; font-weight:600;">⚠️ Пересечение по времени с: ${esc(overlaps.join(', '))}</div>`
                 : '';
 
-            const rawFileIds =
+            const rawAvailableFileIds =
+                ev.available_file_ids ??
                 ev.file_ids ??
                 ev.source_file_ids ??
                 ev.source_file_ids_json ??
                 ev.file_ids_json ??
                 '';
 
-            let fileIds = [];
-            if (Array.isArray(rawFileIds)) {
-                fileIds = rawFileIds.map(x => String(x || '').trim()).filter(Boolean);
-            } else if (typeof rawFileIds === 'string' && rawFileIds.trim()) {
+            let allFileIds = [];
+            if (Array.isArray(rawAvailableFileIds)) {
+                allFileIds = rawAvailableFileIds.map(x => String(x || '').trim()).filter(Boolean);
+            } else if (typeof rawAvailableFileIds === 'string' && rawAvailableFileIds.trim()) {
                 try {
-                    const parsed = JSON.parse(rawFileIds);
+                    const parsed = JSON.parse(rawAvailableFileIds);
                     if (Array.isArray(parsed)) {
-                        fileIds = parsed.map(x => String(x || '').trim()).filter(Boolean);
+                        allFileIds = parsed.map(x => String(x || '').trim()).filter(Boolean);
                     }
                 } catch (_) {}
             }
 
-            if (!fileIds.length) {
+            if (!allFileIds.length) {
                 const singleFid = String(ev.file_id || ev.source_file_id || '').trim();
-                if (singleFid) fileIds = [singleFid];
+                if (singleFid) allFileIds = [singleFid];
             }
 
-            const fileBtns = fileIds.map((fid, idx) => {
-                const label = fileIds.length > 1 ? `🖼 Скрин ${idx + 1}` : '🖼 Скрин';
-                return `<button class="btn" title="Открыть вложение" aria-label="${label}" onclick="openImg('${esc(fid)}')">${label}</button>`;
-            }).join('');
+            const visibleFileIds = new Set(Array.isArray(ev.display_file_ids)
+                ? ev.display_file_ids.map(fileId => String(fileId || '').trim())
+                : allFileIds);
+            const fileBtns = allFileIds.filter(fid => visibleFileIds.has(fid)).map(fid => {
+                const screenNumber = allFileIds.indexOf(fid) + 1;
+                const label = `🖼 Скрин ${screenNumber}`;
+                return `<button class="btn" title="Открыть вложение ${label}" aria-label="${label}" onclick="openImg('${esc(fid)}')">${label}</button>`;
+            });
+
+            const sourceMessageLinks = Array.isArray(ev.source_message_links)
+                ? ev.source_message_links.filter(item => item && item.url)
+                : [];
+            const sourceMessageBtns = sourceMessageLinks.map((source, idx) => {
+                const label = sourceMessageLinks.length > 1
+                    ? `Перейти к исходному сообщению ${idx + 1}`
+                    : 'Перейти к исходному сообщению';
+                return `<button class="btn" title="${label}" aria-label="${label}" onclick="openTelegramMessage('${esc(source.url)}')">💬</button>`;
+            });
 
             const mapBtn = ev.maps_url
                 ? `<a class="btn" href="${esc(ev.maps_url)}" target="_blank" rel="noopener" title="Открыть место на карте" aria-label="Открыть место на карте">📍 Карта</a>`
@@ -3707,8 +4208,8 @@ async def webapp_ui():
             const editBtn = ev.id
                 ? `<button class="btn btn-ghost" title="Редактировать карточку" aria-label="Редактировать карточку" onclick="openEditEvent(${ev.id})">✏️</button>`
                 : '';
-            const primaryActions = fileBtns || mapBtn
-                ? `<div class="actions-primary-row">${fileBtns}${mapBtn}</div>`
+            const primaryActions = fileBtns.length || sourceMessageBtns.length || mapBtn
+                ? `<div class="actions-primary-row">${mapBtn}${fileBtns.join('')}${sourceMessageBtns.join('')}</div>`
                 : '';
             const secondaryActions = `<div class="actions-secondary-row">${refreshBtn}${editBtn}${infoBtn}${delBtn}</div>`;
 
